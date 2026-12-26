@@ -1,0 +1,90 @@
+# hoodedlay
+
+A companion app and in-game overlay for Path of Exile 2, written in Rust with egui.
+
+## Supported systems
+
+- **Windows** and **Linux** (X11 and Wayland). Both are first-class: every feature must work on both.
+- Use cross-platform crates, and keep OS-specific code behind `#[cfg(windows)]` / `#[cfg(target_os = "linux")]` in small, isolated modules.
+- Platform services in use: OS keyring for secrets (Windows Credential Manager, Linux Secret Service), system browser for OAuth, loopback HTTP for the OAuth redirect.
+- Never assume a path layout, path separator or shell. Get config and data directories from the OS, not hardcoded paths.
+
+## Architecture
+
+- **Companion app**: a normal window built with `eframe`. It holds the full UI: settings, OAuth login, character and stash views, and history.
+- **Overlay**: our own implementation on top of egui/eframe (no third-party overlay crate). It's a transparent, undecorated, always-on-top viewport that passes mouse clicks through to the game wherever no egui widget is under the cursor. It shows only small panels, toggled by hotkeys.
+- **Core**: shared logic with no UI code. It covers the PoE API client, game state, log parsing, and config. Both front ends use it.
+- Keep the UI thin. Network and file I/O run off the UI thread, and results come back through channels. Never block inside `ui()` or `gui_run()`.
+
+## Data sources
+
+- **Official PoE API** (https://www.pathofexile.com/developer/docs):
+  - Uses OAuth 2.1. This is a public desktop client, so it uses PKCE with a localhost redirect. The client ID comes from registering the app with GGG.
+  - Every request needs the User-Agent `OAuth {clientId}/{version} (contact: {contact})`.
+  - Respect the `X-Rate-Limit-*` headers and the `Retry-After` header on a 429. Throttle up front; don't wait to hit the limit.
+  - PoE 2 data lives under the `poe2` realm.
+- **Client.txt log**: tail the game log to pick up zone changes, whispers, and similar events. Read it only; never write to it.
+- **Clipboard**: when the user presses Ctrl+C on an item, the game puts the item text on the clipboard. Parse that for item lookups.
+
+## Auth (`src/auth/`)
+
+- Optional. With no client ID configured, login is switched off and the app runs normally. Only account-data features (characters, stashes) may require it. Price check, the overlay and similar features must work logged out.
+- Public client: Authorization Code + PKCE (S256), no client secret. Redirect to a loopback listener on `127.0.0.1:<port>`, which must match the URI registered with GGG.
+- Config from env: `HOODEDLAY_CLIENT_ID`, `HOODEDLAY_CONTACT` (both required), `HOODEDLAY_REDIRECT_URI` (default `http://127.0.0.1:8080/callback`), `HOODEDLAY_SCOPES`.
+- Public-client tokens: access lasts 10 h, refresh 7 days. Refresh tokens rotate (the old one dies at once), and a new one inherits the old expiry. Save rotated tokens straight away, and never refresh in parallel (`Auth` holds the token lock across a refresh).
+- Tokens live only in the OS keyring (`store.rs`), never on disk in plaintext. `TokenSet`'s `Debug` output redacts the tokens.
+- Get API tokens through `Auth::access_token()` (blocking; it refreshes when needed). On a 401, call `invalidate_access_token()` and retry once.
+
+## Price check (`src/item.rs`, `src/trade/`, `src/price_check.rs`)
+
+- Pipeline: item text (clipboard via `arboard`, or pasted) → `item::parse` → `trade::query::Search` (editable filters) → trade search → fetch the first 10 listings.
+- Uses the PoE 2 trade site backend `https://www.pathofexile.com/api/trade2/...` (realm `poe2`). It needs no login, but it isn't GGG's documented API.
+- **Rate limits are strict**: search allows 5 per 10 s, 15 per 60 s and 30 per 5 min; going over locks the IP out for up to 30 min. Every request goes through `trade::limiter`, which learns the rules from the `X-Rate-Limit-Ip` and `-State` headers. Never add automatic or background searches: one user action means at most one search plus one fetch.
+- Trade data (`/data/leagues|stats|items|static`) is cached for 24 h in the OS cache dir (`<cache>/hoodedlay/trade/`).
+- Stat matching quirks of the trade data:
+  - Templates drop the leading `+` (`# to Strength`).
+  - "reduced" and "less" mods are the "increased" and "more" stats with negative values.
+  - Armour and weapons use `… (Local)` variants.
+  - Some stats span two lines.
+  - Rune mods are in the `rune` group (labelled "Augment").
+- The parser handles both the plain Ctrl+C format and the advanced Ctrl+Alt+C format (`{ Prefix Modifier … }` headers, `103(101-110)%` roll ranges).
+- Live check, which makes real requests: `cargo test live -- --ignored --nocapture`.
+
+## Runs (`src/client_log.rs`, `src/runs/`, `src/runs_view.rs`)
+
+- `client_log` parses Client.txt lines. Match messages only from the start of the text after the `[… Client N]` tag, so chat can't fake events.
+- Session: from the first area after a login (`Async connecting to *.login.*`) until the next login, `Closing game gracefully`, or `LOG FILE OPENING`. Run: one area instance (area id + seed), with repeat visits merged. Hideouts, towns and AFK (`AFK mode is now ON/OFF`) pause the timer.
+- History lives in SQLite (`<data>/hoodedlay/runs.sqlite`, `rusqlite` with `bundled`). Client.txt is re-read on start and upserted by stable keys. Deletes are tombstones (`deleted = 1`), so a re-import can't resurrect them and they can be undone.
+- Only the worker thread (`runs::watch`) touches the log and the DB. The UI sends `Command`s and reads `Snapshot`s.
+- Loot values are typed by hand: Client.txt has no item pickups, and reading game memory is off-limits.
+- Check against the real log on this machine: `cargo test real_log -- --ignored --nocapture`.
+
+## Appearance (`src/theme/`, `src/settings.rs`, `src/settings_view.rs`)
+
+- A theme is a `Palette`: 10 colours, dark/light, corner radius, border width, text size, spacing, body/heading/mono fonts, heading scale, backdrop and its strength, and window glow. It maps to a full egui `Style`, and hover, pressed and selection shades are derived. There are five base presets (Iron, Grimoire, Sakura, Ember, Parchment). `ThemeSettings` stores the base plus the user's edited palette. `#[serde(default)]` on `Palette` keeps older settings files loading.
+- Fonts (`theme/fonts.rs`): bundled OFL Latin subsets in `assets/fonts/`, compiled in with `include_bytes!`, with their licences (`include_str!`, shown under Settings → Font licences). egui's defaults stay as fallbacks for other scripts. Every font also gets its own family (`FontChoice::family`), so pickers and theme cards can draw in it. Fonts are only rebuilt when they change.
+- Backdrops (`theme/backdrop.rs`): vector shapes only (gradients, vignettes, seeded detail), with no image assets. Positions are relative to the rect, so they're stable across frames. The app paints the backdrop on the background layer each frame. `panel_fill` is transparent so it shows through, and the top and bottom bars use `Palette::bar_frame`.
+- Our own designs only: no game art, fonts or assets.
+- Settings are JSON at `<config>/hoodedlay/settings.json`, saved on a background thread and again in `on_exit`. `SettingsView::sync` runs every frame and restyles only on change.
+- Don't hard-code colours in views. Use `ui.visuals()` (warn/error/selection) or `theme::success`.
+- egui's default fonts lack many symbols (`●`, `✔`, `✕`). They panic in tests and show as boxes in the app. Draw them (`theme::dot`) or use words.
+- `presets_are_readable` checks WCAG contrast for every preset. Render the Settings tab in each theme to PNGs: `HOODEDLAY_SHOTS=<dir> cargo test render_themes -- --ignored`.
+
+## Rules from GGG's terms (hard constraints)
+
+- Never read or write game memory, inject code, or inspect network packets.
+- Never automate input. One user keypress may trigger at most one action that reaches the server.
+- Show GGG's required notice somewhere visible: "This product isn't affiliated with or endorsed by Grinding Gear Games in any way."
+- The overlay only displays information. It must not play the game for the user.
+- Don't put OAuth tokens or secrets in logs or the repo. Store tokens in the OS keyring.
+
+## Known issues
+
+- **eframe 0.38 API**: the app trait method is `fn ui(&mut self, ui: &mut egui::Ui, frame)`, not the older `update(ctx, ..)`. Panels use `.show(ui, ..)`.
+- **Linux/Wayland**: the dev machine runs Hyprland. Wayland won't let an app place a window globally or force always-on-top. On Linux, PoE 2 runs through Proton on XWayland. Plan to run the overlay under XWayland (unset `WAYLAND_DISPLAY` so winit falls back to X11), or use Hyprland window rules (pin, float, nofocus).
+
+## Commands
+
+- `cargo run`: launch the app.
+- `cargo clippy --all-targets`: lint. Keep it free of warnings.
+- `cargo test`: run tests. Test the core logic (log and item parsing, rate limiter) with fixtures, without the UI.

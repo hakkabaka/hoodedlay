@@ -1,0 +1,27 @@
+# Build output
+/target
+
+# Local app data. The app keeps these in OS folders, outside the repo:
+#   settings: <config>/hoodedlay/settings.json
+#   history:  <data>/hoodedlay/runs.sqlite
+# These patterns are a safety net in case a copy lands in the project.
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+*.db
+settings.json
+*.json.tmp
+*.tmp
+
+# Secrets and local environment
+.env
+.env.*
+
+# Editors and OS
+.idea/
+.vscode/
+.zed/
+*.swp
+.DS_Store
+Thumbs.db
