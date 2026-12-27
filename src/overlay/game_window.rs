@@ -8,7 +8,7 @@ pub type Geometry = [i32; 4];
 pub const TITLE: &str = "Path of Exile 2";
 /// The game under Steam/Proton: `steam_app_<app id>`.
 #[cfg(target_os = "linux")]
-const STEAM_CLASS: &str = "steam_app_2694490";
+pub const STEAM_CLASS: &str = "steam_app_2694490";
 /// Smaller than this is a launcher or splash, not the game.
 const MIN_SIZE: i32 = 400;
 

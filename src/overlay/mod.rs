@@ -50,14 +50,17 @@ pub struct Overlay {
     hotkeys: Result<Hotkeys, String>,
     tracker: Option<GameTracker>,
     #[cfg(target_os = "linux")]
-    hyprland: Arc<Mutex<hyprland::Status>>,
+    hyprland: hyprland::Session,
+    /// On Hyprland the compositor places the window: the builder keeps the
+    /// geometry it opened with, so egui never fights the placement worker.
+    opened_at: Option<Rect>,
 }
 
 pub(crate) struct Panels {
     show_price: bool,
     focus: bool,
     #[cfg(target_os = "linux")]
-    hyprland: Arc<Mutex<hyprland::Status>>,
+    hyprland: hyprland::Session,
     /// Serialize enter/leave operations on one compositor worker.
     #[cfg(target_os = "linux")]
     focus_worker: Option<std::sync::mpsc::Sender<bool>>,
@@ -74,11 +77,8 @@ impl Overlay {
             hotkeys,
             tracker: None,
             #[cfg(target_os = "linux")]
-            hyprland: if enabled {
-                hyprland::setup()
-            } else {
-                std::sync::Arc::new(std::sync::Mutex::new(hyprland::Status::NotHyprland))
-            },
+            hyprland: if enabled { hyprland::setup() } else { hyprland::Session::none() },
+            opened_at: None,
         }
     }
 
@@ -117,15 +117,25 @@ impl Overlay {
             }
         }
         // A custom rectangle never needs game-window discovery.
-        if settings.enabled && custom_area(settings).is_none() {
+        let follow = custom_area(settings).is_none();
+        #[cfg(target_os = "linux")]
+        self.hyprland.set_follow(follow);
+        if settings.enabled && follow {
             self.tracker.get_or_insert_with(|| {
                 let wake = ctx.clone();
-                GameTracker::spawn(move || wake.request_repaint_of(ViewportId::ROOT))
+                #[cfg(target_os = "linux")]
+                let hyprland = self.hyprland.clone();
+                GameTracker::spawn(move || {
+                    #[cfg(target_os = "linux")]
+                    hyprland.nudge();
+                    wake.request_repaint_of(ViewportId::ROOT);
+                })
             });
         } else {
             self.tracker = None;
         }
         if !settings.enabled {
+            self.opened_at = None;
             runs.repaint.overlay(false);
             if let Ok(price) = price_check {
                 price.repaint.overlay(false);
@@ -140,13 +150,21 @@ impl Overlay {
         let events = self.hotkeys.as_ref().ok().map(Hotkeys::events);
         let scale = overlay_scale(ctx);
         let area = self.screen_area(ctx, settings, scale);
+        let area = if self.compositor_places() {
+            *self.opened_at.get_or_insert(area)
+        } else {
+            self.opened_at = None;
+            area
+        };
         let builder = ViewportBuilder::default()
             .with_title(TITLE)
             .with_decorations(false)
             .with_transparent(true)
             .with_always_on_top()
             .with_taskbar(false)
-            .with_resizable(false)
+            // On X11 a fixed-size window gets min = max size hints, and
+            // Hyprland then refuses to resize it over the game.
+            .with_resizable(cfg!(target_os = "linux"))
             .with_position(area.min)
             .with_inner_size(area.size())
             .with_mouse_passthrough(!panels.focus);
@@ -240,7 +258,7 @@ impl Panels {
         // even while the parent is minimized and throttled.
         ctx.send_viewport_cmd_to(viewport_id(), ViewportCommand::MousePassthrough(!on));
         #[cfg(target_os = "linux")]
-        if *self.hyprland.lock().unwrap_or_else(|p| p.into_inner()) == hyprland::Status::Applied {
+        if self.hyprland.status() == hyprland::Status::Applied {
             let worker = self.focus_worker.get_or_insert_with(hyprland::focus_worker);
             let _ = worker.send(on);
             return;
@@ -336,6 +354,16 @@ impl Panels {
 }
 
 impl Overlay {
+    #[cfg(target_os = "linux")]
+    fn compositor_places(&self) -> bool {
+        self.hyprland.places_overlay()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn compositor_places(&self) -> bool {
+        false
+    }
+
     /// Where the overlay goes, in points: the area set in Settings, else
     /// over the game window, else the app window's monitor from the top
     /// left of the screen.
@@ -468,7 +496,7 @@ impl Overlay {
             }
         }
         #[cfg(target_os = "linux")]
-        match &*self.hyprland.lock().unwrap_or_else(|p| p.into_inner()) {
+        match &self.hyprland.status() {
             hyprland::Status::NotHyprland => {}
             hyprland::Status::Applied => {
                 ui.weak("Hyprland: the overlay set up its own window rule (floating, pinned, no focus, no blur).");
@@ -603,6 +631,76 @@ mod tests {
         frame(vec![button(to, false)]);
         frame(vec![]);
         assert_eq!(pos(), [start[0] + 90.0, start[1] + 60.0]);
+    }
+
+    #[test]
+    fn resize_commits_on_release() {
+        use egui::{Event, PointerButton, RawInput};
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(false);
+        let saved = Arc::new(Mutex::new(OverlaySettings::default()));
+        let id = viewport_id();
+        let mut root = ctx.run_ui(RawInput::default(), |ui| {
+            let saved = saved.clone();
+            ui.ctx().show_viewport_deferred(id, ViewportBuilder::default(), move |ui, _| {
+                let mut settings = saved.lock().unwrap();
+                let settings = &mut *settings;
+                panel(ui.ctx(), "Run timer", Place {
+                    pos: &mut settings.runs_pos,
+                    size: &mut settings.runs_size,
+                    default_pos: egui::pos2(100.0, 100.0),
+                    default_size: RUNS_SIZE,
+                }, true, |ui| { ui.label("Test"); });
+            });
+        });
+        root.textures_delta.clear();
+        let cb = root.viewport_output[&id].viewport_ui_cb.as_ref().unwrap();
+        let rect = Arc::new(Mutex::new(Rect::NOTHING));
+        let frame = |events| {
+            let mut input = RawInput {
+                viewport_id: id,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1000.0, 700.0))),
+                events,
+                ..Default::default()
+            };
+            input.viewports.insert(id, egui::ViewportInfo {
+                parent: Some(ViewportId::ROOT),
+                ..Default::default()
+            });
+            ctx.run_ui(input, |ui| cb(ui)).textures_delta.clear();
+            *rect.lock().unwrap() = ctx.memory(|m| m.area_rect(Id::unique(("overlay-panel", "Run timer")))).unwrap_or(Rect::NOTHING);
+        };
+        let button = |pos, pressed| Event::PointerButton {
+            pos, pressed, button: PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![]);
+        frame(vec![]);
+        let before = saved.lock().unwrap().runs_size.unwrap();
+        let r = *rect.lock().unwrap();
+        eprintln!("panel rect {r:?}, size {before:?}");
+        let from = r.right_bottom() - egui::vec2(2.0, 2.0);
+        let to = from + egui::vec2(80.0, 50.0);
+        frame(vec![Event::PointerMoved(from)]);
+        frame(vec![button(from, true)]);
+        frame(vec![Event::PointerMoved(from.lerp(to, 0.5))]);
+        frame(vec![Event::PointerMoved(to)]);
+        frame(vec![button(to, false)]);
+        frame(vec![]);
+        let after = saved.lock().unwrap().runs_size.unwrap();
+        eprintln!("after {after:?} rect {:?}", *rect.lock().unwrap());
+        assert_eq!(after, [before[0] + 80.0, before[1] + 50.0]);
+        // And smaller again.
+        let r = *rect.lock().unwrap();
+        let from = r.right_bottom() - egui::vec2(2.0, 2.0);
+        let to = from - egui::vec2(60.0, 40.0);
+        frame(vec![Event::PointerMoved(from)]);
+        frame(vec![button(from, true)]);
+        frame(vec![Event::PointerMoved(to)]);
+        frame(vec![button(to, false)]);
+        frame(vec![]);
+        let shrunk = saved.lock().unwrap().runs_size.unwrap();
+        eprintln!("shrunk {shrunk:?}");
+        assert_eq!(shrunk, [after[0] - 60.0, after[1] - 40.0]);
     }
 
     /// Renders the Overlay settings section to a PNG, for eyeballing.
