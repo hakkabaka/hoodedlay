@@ -18,8 +18,9 @@ pub struct Rule {
 #[derive(Debug)]
 pub struct Limiter {
     rules: Vec<Rule>,
-    /// Send times, oldest first, kept for the longest rule period.
-    history: VecDeque<Instant>,
+    /// Local sends count in all windows. Server-only hits have unknown
+    /// timestamps and count only in the window that reported them.
+    history: VecDeque<(Instant, Option<Duration>)>,
     blocked_until: Option<Instant>,
 }
 
@@ -47,28 +48,26 @@ impl Limiter {
             .map(|t| t.saturating_duration_since(now))
             .unwrap_or_default();
         for rule in &self.rules {
-            let in_window: Vec<&Instant> = self
-                .history
-                .iter()
-                .filter(|&&t| now.duration_since(t) < rule.period)
-                .collect();
-            if in_window.len() as u32 >= rule.max_hits {
-                // Wait until enough old hits leave the window.
-                let excess = in_window.len() + 1 - rule.max_hits as usize;
-                let release = *in_window[excess - 1] + rule.period;
-                wait = wait.max(release.saturating_duration_since(now));
+            // The Nth newest hit must expire before another is allowed.
+            if let Some((sent, _)) = self.history.iter().rev()
+                .filter(|(_, window)| window.is_none_or(|period| period == rule.period))
+                .nth(rule.max_hits as usize - 1)
+            {
+                wait = wait.max(rule.period.saturating_sub(now.duration_since(*sent)));
             }
         }
         wait
     }
 
     pub fn record(&mut self, now: Instant) {
-        self.history.push_back(now);
+        self.history.push_back((now, None));
     }
 
     /// Applies the rule and state headers from a response.
     pub fn update(&mut self, rules: Option<&str>, state: Option<&str>, now: Instant) {
-        if let Some(parsed) = rules.and_then(parse_triples) {
+        if let Some(parsed) = rules.and_then(parse_triples)
+            && parsed.iter().all(|&(hits, period, _)| hits > 0 && period > 0)
+        {
             self.rules = parsed
                 .iter()
                 .map(|&(max_hits, secs, _)| Rule {
@@ -84,19 +83,35 @@ impl Limiter {
             if penalty > 0 {
                 self.block_for(Duration::from_secs(penalty), now);
             }
-            // The server counted more than we did (other tools, restarts):
-            // add placeholder hits so we respect its count.
+            // Reconcile only the unknown hits for this period. When the
+            // server count drops, discard the oldest estimates first.
             let period = Duration::from_secs(period);
-            let ours = self
-                .history
-                .iter()
-                .filter(|&&t| now.duration_since(t) < period)
-                .count() as u32;
-            for _ in ours..hits {
-                self.history.push_back(now);
+            let mut local = 0;
+            let mut estimated = 0_u32;
+            for &(sent, window) in &self.history {
+                if now.duration_since(sent) < period {
+                    if window.is_none() {
+                        local += 1;
+                    } else if window == Some(period) {
+                        estimated += 1;
+                    }
+                }
+            }
+            let needed = hits.saturating_sub(local);
+            let mut excess = estimated.saturating_sub(needed);
+            if excess > 0 {
+                self.history.retain(|&(sent, window)| {
+                    if excess > 0 && window == Some(period) && now.duration_since(sent) < period {
+                        excess -= 1;
+                        return false;
+                    }
+                    true
+                });
+            }
+            for _ in estimated..needed {
+                self.history.push_back((now, Some(period)));
             }
         }
-        self.history.make_contiguous().sort();
     }
 
     pub fn block_for(&mut self, d: Duration, now: Instant) {
@@ -109,7 +124,7 @@ impl Limiter {
         while self
             .history
             .front()
-            .is_some_and(|&t| now.duration_since(t) >= longest)
+            .is_some_and(|&(t, _)| now.duration_since(t) >= longest)
         {
             self.history.pop_front();
         }
@@ -153,6 +168,41 @@ mod tests {
         // Server says 5 hits already in the 10 s window.
         assert!(l.wait_time(t0) > Duration::ZERO);
         assert_eq!(l.wait_time(t0 + Duration::from_secs(10)), Duration::ZERO);
+    }
+
+    #[test]
+    fn longer_windows_do_not_create_short_cooldowns() {
+        let now = Instant::now();
+        for state in ["1:10:0,4:60:0,25:300:0", "25:300:0,4:60:0,1:10:0"] {
+            let mut l = Limiter::new(&[(5, 10), (15, 60), (30, 300)]);
+            l.record(now);
+            l.update(None, Some(state), now);
+            for _ in 0..4 {
+                assert_eq!(l.wait_time(now), Duration::ZERO);
+                l.record(now);
+            }
+            assert_eq!(l.wait_time(now), Duration::from_secs(10));
+            let later = now + Duration::from_secs(10);
+            assert_eq!(l.wait_time(later), Duration::ZERO);
+            l.record(later);
+            assert_eq!(l.wait_time(later), Duration::from_secs(290));
+        }
+    }
+
+    #[test]
+    fn falling_server_counts_retire_estimates_but_keep_local_hits() {
+        let now = Instant::now();
+        let mut l = Limiter::new(&[(5, 10)]);
+        l.record(now);
+        l.update(None, Some("4:10:0"), now);
+        l.record(now);
+        l.update(None, Some("2:10:0"), now);
+        assert_eq!(l.wait_time(now), Duration::ZERO);
+        l.update(None, Some("0:10:0"), now);
+        for _ in 0..3 {
+            l.record(now);
+        }
+        assert_eq!(l.wait_time(now), Duration::from_secs(10));
     }
 
     #[test]

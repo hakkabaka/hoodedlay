@@ -23,12 +23,12 @@ const WEB_BASE: &str = "https://www.pathofexile.com/trade2/search/poe2";
 const REALM: &str = "poe2";
 /// The fetch endpoint takes at most 10 ids per call.
 pub const FETCH_PAGE: usize = 10;
-/// Waits up to this long for a rate-limit slot; beyond it, report instead.
-const MAX_INLINE_WAIT: Duration = Duration::from_secs(3);
+/// Allow a completed search to finish fetching its listings.
+const MAX_FETCH_WAIT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, thiserror::Error)]
 pub enum TradeError {
-    #[error("rate limited by the trade site; try again in {}s", .0.as_secs().max(1))]
+    #[error("rate limited by the trade site; try again in {}s", .0.as_secs_f64().ceil().max(1.0))]
     RateLimited(Duration),
     #[error("trade site error: {0}")]
     Api(String),
@@ -190,10 +190,12 @@ impl TradeClient {
         // Held for the whole request, so concurrent callers queue up.
         let mut lim = limiter.lock().unwrap_or_else(|p| p.into_inner());
         let wait = lim.wait_time(Instant::now());
-        if wait > MAX_INLINE_WAIT {
-            return Err(TradeError::RateLimited(wait));
+        if !wait.is_zero() {
+            if matches!(endpoint, Endpoint::Search) || wait > MAX_FETCH_WAIT {
+                return Err(TradeError::RateLimited(wait));
+            }
+            std::thread::sleep(wait);
         }
-        std::thread::sleep(wait);
         lim.record(Instant::now());
         let resp = build().send()?;
         let headers = resp.headers();
@@ -205,7 +207,7 @@ impl TradeClient {
                 .unwrap_or(60);
             let d = Duration::from_secs(secs);
             lim.block_for(d, Instant::now());
-            return Err(TradeError::RateLimited(d));
+            return Err(TradeError::RateLimited(lim.wait_time(Instant::now())));
         }
         check(resp)
     }
@@ -228,6 +230,15 @@ fn urlencode(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes())
         .collect::<String>()
         .replace('+', "%20")
+}
+
+#[cfg(test)]
+#[test]
+fn short_search_cooldown_returns_without_sending() {
+    let client = TradeClient::new(None).unwrap();
+    client.search_limit.lock().unwrap().block_for(Duration::from_secs(2), Instant::now());
+    let result = client.send(Endpoint::Search, || panic!("blocked request was built"));
+    assert!(matches!(result, Err(TradeError::RateLimited(_))));
 }
 
 #[cfg(test)]

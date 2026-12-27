@@ -13,7 +13,7 @@ use crate::item::{self, Item};
 use crate::repaint::Repaints;
 use crate::trade::data::TradeData;
 use crate::trade::query::{DEFAULT_TOLERANCE, Search};
-use crate::trade::{Listing, TradeClient};
+use crate::trade::{Listing, TradeClient, TradeError};
 
 type Shared<T> = Arc<Mutex<Option<T>>>;
 
@@ -27,6 +27,7 @@ const STATUS_OPTIONS: &[(&str, &str)] = &[
 
 #[derive(Clone)]
 struct Results {
+    cached: bool,
     checked: u64,
     samples: Vec<summary::Sample>,
     league: String,
@@ -37,6 +38,9 @@ struct Results {
 
 impl Results {
     fn summary_ui(&self, ui: &mut egui::Ui, data: &TradeData) {
+        if self.cached {
+            ui.colored_label(ui.visuals().warn_fg_color, "Search rate limited. Showing saved listings.");
+        }
         let age = crate::auth::now_unix().saturating_sub(self.checked);
         ui.ctx().request_repaint_after(std::time::Duration::from_secs(60 - age % 60));
         let count = self.listings.len();
@@ -66,7 +70,7 @@ impl Results {
 
 enum Completion {
     Copied(Result<String, String>, bool),
-    Searched(Result<Results, String>),
+    Searched(Result<Results, TradeError>),
 }
 
 /// Keep the form busy until the UI consumes the reply, including the gap
@@ -270,10 +274,14 @@ impl PriceCheck {
         self.pending = None;
         match reply {
             Ok(Completion::Searched(result)) => {
-                if let Ok(r) = &result {
-                    self.remember(r);
-                }
-                self.results = Some(result);
+                self.results = Some(match result {
+                    Ok(r) => {
+                        self.remember(&r);
+                        Ok(r)
+                    }
+                    Err(e @ TradeError::RateLimited(_)) => self.cached_results().ok_or_else(|| e.to_string()),
+                    Err(e) => Err(e.to_string()),
+                });
             }
             Ok(Completion::Copied(Ok(text), true)) if self.item.is_some() && text == self.input => {
                 self.close = true;
@@ -527,6 +535,7 @@ impl PriceCheck {
                 .and_then(|found| {
                     let listings = client.fetch(&found)?;
                     Ok(Results {
+                        cached: false,
                         checked: crate::auth::now_unix(),
                         samples: summary::summarize(&listings),
                         league,
@@ -534,8 +543,7 @@ impl PriceCheck {
                         total: found.total,
                         listings,
                     })
-                })
-                .map_err(|e| e.to_string());
+                });
             Completion::Searched(result)
         }));
     }
@@ -818,7 +826,7 @@ mod tests {
         panel.status = "online";
         let filters = panel.search.clone().unwrap();
         for n in 0..15 {
-            let r = Results { checked: n, league: format!("League {n}"), total: n,
+            let r = Results { cached: false, checked: n, league: format!("League {n}"), total: n,
                 search_id: n.to_string(), listings: vec![], samples: vec![] };
             panel.remember(&r);
             panel.remember(&r);
@@ -841,6 +849,24 @@ mod tests {
         assert_eq!(panel.status, "online");
         assert_eq!(panel.results.as_ref().unwrap().as_ref().unwrap().checked, 13);
         assert!(panel.pending.is_none());
+
+        // A blocked refresh can display exactly this snapshot without
+        // changing its age or recording another successful search.
+        let (tx, reply) = mpsc::channel();
+        panel.pending = Some(Pending { label: "Searching", reply });
+        tx.send(Completion::Searched(Err(TradeError::RateLimited(
+            std::time::Duration::from_secs(2),
+        )))).unwrap();
+        panel.update();
+        let saved = panel.results.as_ref().unwrap().as_ref().unwrap();
+        assert!(saved.cached);
+        assert_eq!(saved.checked, 13);
+        assert_eq!(panel.recent.len(), 12);
+        panel.status = "any";
+        assert!(panel.cached_results().is_none());
+        panel.status = "online";
+        panel.league = "Different league".into();
+        assert!(panel.cached_results().is_none());
     }
 
     #[test]

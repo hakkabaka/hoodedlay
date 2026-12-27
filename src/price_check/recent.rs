@@ -14,6 +14,19 @@ pub(super) struct Check {
 }
 
 impl PriceCheck {
+    pub(super) fn cached_results(&self) -> Option<Results> {
+        let filters = self.search.as_ref()?;
+        let check = self.recent.iter().find(|c| {
+            c.input == self.input
+                && c.filters == *filters
+                && c.status == self.status
+                && c.results.league == self.league
+        })?;
+        let mut results = check.results.clone();
+        results.cached = true;
+        Some(results)
+    }
+
     pub(super) fn remember(&mut self, results: &Results) {
         let (Some(item), Some(filters), Some(title)) = (&self.item, &self.search, self.title())
         else {
