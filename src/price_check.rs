@@ -41,6 +41,11 @@ pub struct PriceCheck {
     /// The hotkey's copy in flight: set until its result is taken.
     copying: Arc<AtomicBool>,
     copied: Shared<Result<String, String>>,
+    /// The copy in flight was made with the overlay panel open: the same
+    /// item again closes the panel instead of searching.
+    close_if_same: bool,
+    /// Set when the panel should close; taken by `take_close`.
+    close: bool,
     ctx: egui::Context,
 }
 
@@ -73,6 +78,8 @@ impl PriceCheck {
             busy: Arc::new(AtomicBool::new(false)),
             copying: Arc::new(AtomicBool::new(false)),
             copied: Arc::new(Mutex::new(None)),
+            close_if_same: false,
+            close: false,
             ctx,
         })
     }
@@ -141,7 +148,10 @@ impl PriceCheck {
     /// `send_copy` sends the game one Ctrl+C, so the hovered item lands on
     /// the clipboard; the item is then parsed and searched once. Ignored
     /// while a copy or search is running.
-    pub fn hotkey_check(&mut self, send_copy: fn() -> Result<(), String>) {
+    ///
+    /// `close_if_same`: the overlay panel is open. If the copied item is the
+    /// one already shown, nothing is searched and `take_close` returns true.
+    pub fn hotkey_check(&mut self, send_copy: fn() -> Result<(), String>, close_if_same: bool) {
         if self.busy.load(Ordering::SeqCst) || self.copying.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -150,7 +160,7 @@ impl PriceCheck {
             self.message = Some("Trade data is still loading. Try again in a moment.".into());
             return;
         }
-        self.message = None;
+        self.close_if_same = close_if_same;
         let (slot, ctx) = (self.copied.clone(), self.ctx.clone());
         std::thread::spawn(move || {
             *slot.lock().unwrap() = Some(copy_item(send_copy));
@@ -162,8 +172,11 @@ impl PriceCheck {
     pub fn update(&mut self) {
         let Some(result) = self.copied.lock().unwrap().take() else { return };
         self.copying.store(false, Ordering::SeqCst);
+        let close_if_same = std::mem::take(&mut self.close_if_same);
         match (result, self.loaded_data()) {
+            (Ok(text), _) if close_if_same && text == self.input => self.close = true,
             (Ok(text), Some(data)) => {
+                self.message = None;
                 self.ensure_league(&data);
                 self.input = text;
                 self.parse_input(&data, true);
@@ -172,6 +185,12 @@ impl PriceCheck {
             (Ok(_), None) => {}
             (Err(e), _) => self.message = Some(e),
         }
+    }
+
+    /// Whether the overlay panel should close: the hotkey was pressed again
+    /// on the item it already shows.
+    pub fn take_close(&mut self) -> bool {
+        std::mem::take(&mut self.close)
     }
 
     /// A clearer message than the parser's when the clipboard isn't an item.
