@@ -24,3 +24,6 @@ webbrowser = "1.2.9"
 [dev-dependencies]
 egui_kittest = { version = "0.38", features = ["wgpu"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
+
+[build-dependencies]
+winresource = "0.1.34"

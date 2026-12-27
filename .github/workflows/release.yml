@@ -80,7 +80,7 @@ jobs:
           cp assets/fonts/*-OFL.txt "$dir/licenses/"
           if [ "$RUNNER_OS" = "Linux" ]; then
             install -m755 packaging/linux/install.sh "$dir/"
-            cp packaging/linux/hoodedlay.svg "$dir/"
+            cp assets/icon/hoodedlay.svg "$dir/"
           fi
           if [ "$RUNNER_OS" = "Windows" ]; then
             7z a "$dir.zip" "$dir" > /dev/null

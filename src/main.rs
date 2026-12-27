@@ -27,8 +27,14 @@ use settings_view::SettingsView;
 const GGG_NOTICE: &str = "This product isn't affiliated with or endorsed by Grinding Gear Games in any way.";
 
 fn main() -> eframe::Result {
+    let mut viewport = egui::ViewportBuilder::default().with_inner_size([760.0, 620.0]);
+    // Title bar and taskbar icon. Bundled, so it can't fail at runtime
+    // unless the file is corrupt; then the OS default is fine.
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon/hoodedlay.png")) {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([760.0, 620.0]),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
@@ -233,5 +239,14 @@ impl eframe::App for App {
                 }
             });
         self.show_account = open;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn bundled_window_icon_decodes() {
+        let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon/hoodedlay.png")).unwrap();
+        assert_eq!((icon.width, icon.height), (256, 256));
     }
 }
