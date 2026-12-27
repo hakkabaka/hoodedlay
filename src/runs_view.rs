@@ -96,6 +96,116 @@ impl RunsView {
         }
     }
 
+    /// The compact run timer for the overlay: where you are, this run's
+    /// time, and the session so far.
+    pub fn overlay_ui(&mut self, ui: &mut egui::Ui) {
+        let snap = self.worker.snapshot();
+        let now = chrono::Utc::now().timestamp();
+        match &snap.status {
+            Status::Watching => {}
+            Status::Loading => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Reading the game log…");
+                });
+                return;
+            }
+            Status::NotFound => {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    "Client.txt not found. Set it in the app's Runs tab.",
+                );
+                return;
+            }
+            Status::Error(e) => {
+                ui.colored_label(
+                    ui.visuals().error_fg_color,
+                    format!("Can't read the log: {e}"),
+                );
+                return;
+            }
+        }
+        let Some(s) = snap.sessions.last().filter(|s| s.is_live(now)) else {
+            ui.weak("No session in progress. It starts when you enter an area.");
+            return;
+        };
+        ui.ctx().request_repaint_after(Duration::from_secs(1));
+
+        match &s.location {
+            Some(loc) if loc.afk => {
+                ui.label(format!("AFK in {}", loc.name));
+                ui.weak("Timer paused");
+            }
+            Some(loc) if loc.kind.pauses() => {
+                ui.label(format!("In {}", loc.name));
+                ui.weak(format!(
+                    "Timer paused for {}",
+                    fmt_duration((now - loc.since).max(0))
+                ));
+            }
+            Some(loc) => match loc.run {
+                Some(i) => {
+                    ui.label(format!("{} ({})", loc.name, loc.kind.label()));
+                    ui.label(
+                        egui::RichText::new(fmt_duration(s.run_secs(i, now)))
+                            .heading()
+                            .strong(),
+                    );
+                }
+                None => {
+                    ui.weak(format!("In {} (deleted run, not timed)", loc.name));
+                }
+            },
+            None => {
+                ui.weak("Waiting for the first area…");
+            }
+        }
+
+        ui.separator();
+        let maps: Vec<usize> = (0..s.runs.len())
+            .filter(|&i| s.runs[i].kind == AreaKind::Map)
+            .collect();
+        ui.label(format!(
+            "Session {} · in zones {}",
+            fmt_duration(s.duration(now)),
+            fmt_duration(s.active_secs(now))
+        ));
+        if !maps.is_empty() {
+            let total: i64 = maps.iter().map(|&i| s.run_secs(i, now)).sum();
+            ui.label(format!(
+                "{} maps, avg {}",
+                maps.len(),
+                fmt_duration(total / maps.len() as i64)
+            ));
+        }
+        let deaths: u32 = s.runs.iter().map(|r| r.deaths).sum();
+        if deaths > 0 {
+            ui.label(format!("{deaths} deaths"));
+        }
+        let totals = self.loot_totals(s);
+        let hours = s.duration(now) as f64 / 3600.0;
+        if !totals.is_empty() && hours >= 0.05 {
+            let rate: Vec<String> = totals
+                .iter()
+                .map(|(c, a)| format!("{} {c}", fmt_amount(a / hours)))
+                .collect();
+            ui.label(format!("Loot {} per hour", rate.join(" + ")));
+        }
+    }
+
+    /// Typed-in loot for a session, per currency.
+    fn loot_totals(&self, s: &Session) -> BTreeMap<&'static str, f64> {
+        let mut totals = BTreeMap::new();
+        for run in &s.runs {
+            if let Some(l) = self.loot_of(&s.run_key(run), run)
+                && l.amount > 0.0
+            {
+                *totals.entry(l.currency.short()).or_default() += l.amount;
+            }
+        }
+        totals
+    }
+
     /// What the row shows: a pending edit, else the stored value.
     fn loot_of(&self, key: &RunKey, run: &Run) -> Option<Loot> {
         match self.pending.get(key) {
@@ -229,14 +339,7 @@ impl RunsView {
             }
         });
 
-        let mut totals: BTreeMap<&str, f64> = BTreeMap::new();
-        for run in &s.runs {
-            if let Some(l) = self.loot_of(&s.run_key(run), run)
-                && l.amount > 0.0
-            {
-                *totals.entry(l.currency.short()).or_default() += l.amount;
-            }
-        }
+        let totals = self.loot_totals(s);
         let hours = s.duration(now) as f64 / 3600.0;
         ui.horizontal_wrapped(|ui| {
             if totals.is_empty() {

@@ -1,6 +1,6 @@
 [package]
 name = "hoodedlay"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [dependencies]
@@ -8,8 +8,9 @@ arboard = { version = "3.7.0", features = ["wayland-data-control"] }
 base64 = "0.23.1"
 chrono = { version = "0.4.46", default-features = false, features = ["clock", "std"] }
 directories = "6.0.0"
-eframe = "0.38.1"
+eframe = { version = "0.38.1", features = ["glow"] }
 getrandom = "0.4.4"
+global-hotkey = "0.11.0"
 keyring = "4.2.0"
 regex = "1.13.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "json", "form", "rustls"] }
@@ -27,3 +28,10 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 
 [build-dependencies]
 winresource = "0.1.34"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+winit = { version = "0.30.13", default-features = false, features = ["x11"] }
+x11rb = { version = "0.13", features = ["xtest"] }
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
