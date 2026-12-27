@@ -4,7 +4,8 @@ use std::sync::mpsc::Sender;
 
 use eframe::egui::{self, Color32, RichText, Sense, Stroke, Vec2};
 
-use crate::settings::{self, AppSettings};
+use crate::overlay::Overlay;
+use crate::settings::{self, AppSettings, OverlaySettings};
 use crate::theme::{Backdrop, BaseTheme, FontChoice, Palette, Rgb, backdrop};
 
 const CARD_WIDTH: f32 = 180.0;
@@ -73,10 +74,23 @@ impl SettingsView {
         }
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui) {
+    pub fn overlay_enabled(&self) -> bool {
+        self.settings.overlay.enabled
+    }
+
+    pub fn overlay_mut(&mut self) -> &mut OverlaySettings {
+        &mut self.settings.overlay
+    }
+
+    pub fn ui(&mut self, ui: &mut egui::Ui, overlay: Option<&Overlay>) {
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             if let Some(e) = &self.load_error {
                 ui.colored_label(ui.visuals().warn_fg_color, format!("{e}. Using defaults."));
+            }
+            if let Some(overlay) = overlay {
+                overlay.settings_ui(ui, &mut self.settings.overlay);
+                ui.add_space(8.0);
+                ui.separator();
             }
             ui.heading("Appearance");
             ui.add_space(4.0);
@@ -338,7 +352,7 @@ mod tests {
     impl SettingsView {
         /// No disk: nothing loaded, nothing saved.
         fn detached(theme: ThemeSettings) -> Self {
-            let settings = AppSettings { theme };
+            let settings = AppSettings { theme, ..Default::default() };
             Self {
                 saved: settings.clone(),
                 settings,
@@ -362,7 +376,7 @@ mod tests {
             .with_size([1200.0, 900.0])
             .build_ui(|ui| {
                 view.sync(ui.ctx());
-                view.ui(ui);
+                view.ui(ui, None);
             });
         harness.run();
         harness.get_by_label("Reset to Iron").click();
@@ -387,7 +401,7 @@ mod tests {
                 .build_ui(|ui| {
                     view.sync(ui.ctx());
                     backdrop::paint(ui.painter(), ui.max_rect().expand(8.0), &view.palette());
-                    egui::Frame::central_panel(ui.style()).show(ui, |ui| view.ui(ui));
+                    egui::Frame::central_panel(ui.style()).show(ui, |ui| view.ui(ui, None));
                 });
             harness.run();
             let img = harness.render().unwrap();

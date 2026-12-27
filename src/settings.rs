@@ -13,6 +13,51 @@ use crate::theme::ThemeSettings;
 pub struct AppSettings {
     #[serde(default)]
     pub theme: ThemeSettings,
+    #[serde(default)]
+    pub overlay: OverlaySettings,
+}
+
+/// The in-game overlay: hotkeys and where its panels sit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OverlaySettings {
+    /// On Linux, changing this needs a restart: the overlay runs the whole
+    /// app under X11 (XWayland).
+    pub enabled: bool,
+    /// Hotkeys in `global-hotkey` syntax, e.g. `Ctrl+D`. Empty = unbound.
+    pub price_check_key: String,
+    pub runs_key: String,
+    pub hide_key: String,
+    pub edit_key: String,
+    /// Screen area the overlay covers, in physical pixels: `[x, y, w, h]`.
+    /// `None` covers the monitor the app window is on, from its top left.
+    pub area: Option<[i32; 4]>,
+    /// Panel positions inside the overlay, in points.
+    pub price_pos: Option<[f32; 2]>,
+    pub runs_pos: Option<[f32; 2]>,
+    /// Panel sizes (inside, in points), set in edit mode.
+    pub price_size: Option<[f32; 2]>,
+    pub runs_size: Option<[f32; 2]>,
+    /// Show the run timer whenever a session is live.
+    pub runs_visible: bool,
+}
+
+impl Default for OverlaySettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            price_check_key: "Ctrl+D".into(),
+            runs_key: "Ctrl+Shift+R".into(),
+            hide_key: "Ctrl+Shift+H".into(),
+            edit_key: "Ctrl+Shift+E".into(),
+            area: None,
+            price_pos: None,
+            runs_pos: None,
+            price_size: None,
+            runs_size: None,
+            runs_visible: false,
+        }
+    }
 }
 
 pub fn settings_path() -> Option<PathBuf> {

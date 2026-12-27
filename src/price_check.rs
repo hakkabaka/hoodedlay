@@ -38,6 +38,9 @@ pub struct PriceCheck {
     message: Option<String>,
     results: Shared<Result<Results, String>>,
     busy: Arc<AtomicBool>,
+    /// The hotkey's copy in flight: set until its result is taken.
+    copying: Arc<AtomicBool>,
+    copied: Shared<Result<String, String>>,
     ctx: egui::Context,
 }
 
@@ -68,11 +71,14 @@ impl PriceCheck {
             message: None,
             results: Arc::new(Mutex::new(None)),
             busy: Arc::new(AtomicBool::new(false)),
+            copying: Arc::new(AtomicBool::new(false)),
+            copied: Arc::new(Mutex::new(None)),
             ctx,
         })
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui) {
+        self.update();
         let data = match &*self.data.lock().unwrap() {
             None => {
                 ui.horizontal(|ui| {
@@ -87,9 +93,7 @@ impl PriceCheck {
             }
             Some(Ok(d)) => d.clone(),
         };
-        if self.league.is_empty() {
-            self.league = data.default_league().unwrap_or_default().to_owned();
-        }
+        self.ensure_league(&data);
 
         self.toolbar(ui, &data);
         if let Some(msg) = &self.message {
@@ -114,6 +118,191 @@ impl PriceCheck {
             self.filters_ui(ui);
             self.results_ui(ui, &data);
         });
+    }
+
+    fn ensure_league(&mut self, data: &TradeData) {
+        if self.league.is_empty() {
+            self.league = data.default_league().unwrap_or_default().to_owned();
+        }
+    }
+
+    fn loaded_data(&self) -> Option<Arc<TradeData>> {
+        self.data
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|d| d.as_ref().ok())
+            .cloned()
+    }
+
+    /// The overlay hotkey: one clipboard read and at most one search, like
+    /// the Check clipboard button. Ignored while a search is running.
+    ///
+    /// `send_copy` sends the game one Ctrl+C, so the hovered item lands on
+    /// the clipboard; the item is then parsed and searched once. Ignored
+    /// while a copy or search is running.
+    pub fn hotkey_check(&mut self, send_copy: fn() -> Result<(), String>) {
+        if self.busy.load(Ordering::SeqCst) || self.copying.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if self.loaded_data().is_none() {
+            self.copying.store(false, Ordering::SeqCst);
+            self.message = Some("Trade data is still loading. Try again in a moment.".into());
+            return;
+        }
+        self.message = None;
+        let (slot, ctx) = (self.copied.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            *slot.lock().unwrap() = Some(copy_item(send_copy));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Call every frame: picks up the hotkey's copied item and searches it.
+    pub fn update(&mut self) {
+        let Some(result) = self.copied.lock().unwrap().take() else { return };
+        self.copying.store(false, Ordering::SeqCst);
+        match (result, self.loaded_data()) {
+            (Ok(text), Some(data)) => {
+                self.ensure_league(&data);
+                self.input = text;
+                self.parse_input(&data, true);
+                self.explain_non_item();
+            }
+            (Ok(_), None) => {}
+            (Err(e), _) => self.message = Some(e),
+        }
+    }
+
+    /// A clearer message than the parser's when the clipboard isn't an item.
+    fn explain_non_item(&mut self) {
+        if self.item.is_none() && !self.input.contains("Rarity:") {
+            self.message =
+                Some("That isn't item text. Hover an item in game, then press the hotkey.".into());
+        }
+    }
+
+    /// The compact panel for the overlay. Uses the league and listing
+    /// status picked in the app.
+    pub fn overlay_ui(&mut self, ui: &mut egui::Ui, hotkey: &str) {
+        let data = match &*self.data.lock().unwrap() {
+            None => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Loading trade data…");
+                });
+                return;
+            }
+            Some(Err(e)) => {
+                ui.colored_label(ui.visuals().error_fg_color, e);
+                return;
+            }
+            Some(Ok(d)) => d.clone(),
+        };
+        let busy = self.busy.load(Ordering::Relaxed);
+        if self.copying.load(Ordering::Relaxed) {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Copying the item…");
+            });
+        } else if busy {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Searching…");
+            });
+        }
+        if let Some(msg) = &self.message {
+            ui.colored_label(ui.visuals().warn_fg_color, msg);
+        }
+        if let Some(title) = self.title() {
+            ui.label(egui::RichText::new(title).strong());
+            egui::CollapsingHeader::new("Filters")
+                .id_salt("overlay-filters")
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(260.0)
+                        .show(ui, |ui| {
+                            self.filter_controls(ui);
+                        });
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Search again"))
+                        .on_hover_text("One search with these filters")
+                        .clicked()
+                    {
+                        self.run_search();
+                    }
+                });
+        } else if !busy && self.message.is_none() {
+            let key = if hotkey.trim().is_empty() {
+                "the price check hotkey"
+            } else {
+                hotkey
+            };
+            ui.weak(format!(
+                "In game, hover an item and press Ctrl+C, then {key}."
+            ));
+        }
+        self.results_compact(ui, &data);
+    }
+
+    fn results_compact(&self, ui: &mut egui::Ui, data: &TradeData) {
+        let guard = self.results.lock().unwrap();
+        let Some(results) = &*guard else { return };
+        let r = match results {
+            Ok(r) => r,
+            Err(e) => {
+                ui.colored_label(ui.visuals().error_fg_color, e);
+                return;
+            }
+        };
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(format!("{} listed in {}", r.total, r.league));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.link("Trade site").clicked() {
+                    let _ = webbrowser::open(&TradeClient::web_url(&r.league, &r.search_id));
+                }
+            });
+        });
+        if r.listings.is_empty() {
+            ui.weak("No listings match. Untick some filters and search again.");
+            return;
+        }
+        let now = crate::auth::now_unix();
+        egui::Grid::new("overlay-listings")
+            .striped(true)
+            .num_columns(3)
+            .show(ui, |ui| {
+                for l in &r.listings {
+                    let mut price = match &l.listing.price {
+                        Some(p) => format!(
+                            "{} {}",
+                            fmt_amount(p.amount),
+                            data.currency_name(&p.currency)
+                        ),
+                        None => "no price".to_owned(),
+                    };
+                    if let Some(s) = l.item.stack_size.filter(|&s| s > 1) {
+                        price.push_str(&format!(" for {s}"));
+                    }
+                    ui.strong(price);
+                    ui.label(
+                        l.listing
+                            .indexed
+                            .as_deref()
+                            .and_then(parse_iso_utc)
+                            .map(|t| ago(now.saturating_sub(t)))
+                            .unwrap_or_default(),
+                    );
+                    ui.weak(
+                        l.listing
+                            .account
+                            .as_ref()
+                            .map_or(String::new(), |a| a.status().to_string()),
+                    );
+                    ui.end_row();
+                }
+            });
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui, data: &TradeData) {
@@ -184,6 +373,7 @@ impl PriceCheck {
             Ok(text) => {
                 self.input = text;
                 self.parse_input(data, true);
+                self.explain_non_item();
             }
             Err(e) => self.message = Some(format!("couldn't read the clipboard: {e}")),
         }
@@ -244,18 +434,28 @@ impl PriceCheck {
         });
     }
 
-    fn filters_ui(&mut self, ui: &mut egui::Ui) {
-        let (Some(item), Some(search)) = (&self.item, &mut self.search) else {
-            return;
-        };
-        let title = match (&item.name, &search.base) {
+    /// The item's name and base, once one is parsed.
+    fn title(&self) -> Option<String> {
+        let (item, search) = (self.item.as_ref()?, self.search.as_ref()?);
+        Some(match (&item.name, &search.base) {
             (Some(n), Some(b)) => format!("{n}, {b}"),
             (None, Some(b)) => b.clone(),
             (Some(n), None) => n.clone(),
             (None, None) => item.type_line.clone(),
-        };
-        ui.heading(title);
+        })
+    }
 
+    fn filters_ui(&mut self, ui: &mut egui::Ui) {
+        let Some(title) = self.title() else { return };
+        ui.heading(title);
+        self.filter_controls(ui);
+        ui.separator();
+    }
+
+    fn filter_controls(&mut self, ui: &mut egui::Ui) {
+        let Some(search) = &mut self.search else {
+            return;
+        };
         ui.horizontal(|ui| {
             if let Some(t) = &mut search.item_level {
                 ui.checkbox(&mut t.enabled, "Item level ≥");
@@ -270,23 +470,24 @@ impl PriceCheck {
             }
         });
 
-        egui::Grid::new("stat_filters").striped(true).show(ui, |ui| {
-            for f in &mut search.stats {
-                let label = if f.kind.label().is_empty() {
-                    f.text.clone()
-                } else {
-                    format!("{} ({})", f.text, f.kind.label())
-                };
-                ui.checkbox(&mut f.enabled, label);
-                bound(ui, "min", &mut f.min);
-                bound(ui, "max", &mut f.max);
-                ui.end_row();
-            }
-        });
+        egui::Grid::new("stat_filters")
+            .striped(true)
+            .show(ui, |ui| {
+                for f in &mut search.stats {
+                    let label = if f.kind.label().is_empty() {
+                        f.text.clone()
+                    } else {
+                        format!("{} ({})", f.text, f.kind.label())
+                    };
+                    ui.checkbox(&mut f.enabled, label);
+                    bound(ui, "min", &mut f.min);
+                    bound(ui, "max", &mut f.max);
+                    ui.end_row();
+                }
+            });
         for line in &search.unmatched {
             ui.weak(format!("not searchable: {line}"));
         }
-        ui.separator();
     }
 
     fn results_ui(&self, ui: &mut egui::Ui, data: &TradeData) {
@@ -353,6 +554,31 @@ impl PriceCheck {
                 ui.end_row();
             }
         });
+    }
+}
+
+/// Sends the copy keystroke and waits for the game to put the item on the
+/// clipboard. Off the UI thread.
+fn copy_item(send_copy: fn() -> Result<(), String>) -> Result<String, String> {
+    const WAIT: std::time::Duration = std::time::Duration::from_millis(1000);
+    const STEP: std::time::Duration = std::time::Duration::from_millis(30);
+    let mut clipboard =
+        arboard::Clipboard::new().map_err(|e| format!("couldn't read the clipboard: {e}"))?;
+    let before = clipboard.get_text().ok();
+    send_copy().map_err(|e| format!("couldn't copy the item: {e}"))?;
+    let start = std::time::Instant::now();
+    let mut text = before.clone();
+    while start.elapsed() < WAIT {
+        std::thread::sleep(STEP);
+        text = clipboard.get_text().ok();
+        if text.is_some() && text != before {
+            break;
+        }
+    }
+    match text {
+        // Changed, or the same item copied again.
+        Some(t) if Some(&t) != before.as_ref() || t.contains("Rarity:") => Ok(t),
+        _ => Err("Nothing was copied. Hover an item in game, then press the hotkey.".into()),
     }
 }
 

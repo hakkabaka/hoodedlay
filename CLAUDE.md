@@ -12,7 +12,7 @@ A companion app and in-game overlay for Path of Exile 2, written in Rust with eg
 ## Architecture
 
 - **Companion app**: a normal window built with `eframe`. It holds the full UI: settings, OAuth login, character and stash views, and history.
-- **Overlay**: our own implementation on top of egui/eframe (no third-party overlay crate). It's a transparent, undecorated, always-on-top viewport that passes mouse clicks through to the game wherever no egui widget is under the cursor. It shows only small panels, toggled by hotkeys.
+- **Overlay**: our own implementation on top of egui/eframe (no third-party overlay crate). It's a transparent, undecorated, always-on-top viewport over the game window. Normally it's display-only and every click passes through to the game; in focus mode (a hotkey) it takes mouse and keyboard so panels can be clicked, moved and resized. It shows only small panels, toggled by hotkeys.
 - **Core**: shared logic with no UI code. It covers the PoE API client, game state, log parsing, and config. Both front ends use it.
 - Keep the UI thin. Network and file I/O run off the UI thread, and results come back through channels. Never block inside `ui()` or `gui_run()`.
 
@@ -24,7 +24,7 @@ A companion app and in-game overlay for Path of Exile 2, written in Rust with eg
   - Respect the `X-Rate-Limit-*` headers and the `Retry-After` header on a 429. Throttle up front; don't wait to hit the limit.
   - PoE 2 data lives under the `poe2` realm.
 - **Client.txt log**: tail the game log to pick up zone changes, whispers, and similar events. Read it only; never write to it.
-- **Clipboard**: when the user presses Ctrl+C on an item, the game puts the item text on the clipboard. Parse that for item lookups.
+- **Clipboard**: when Ctrl+C is pressed on an item, the game puts the item text on the clipboard. Parse that for item lookups. The price check hotkey sends that Ctrl+C itself (see the GGG rules below).
 
 ## Auth (`src/auth/`)
 
@@ -70,10 +70,19 @@ A companion app and in-game overlay for Path of Exile 2, written in Rust with eg
 - egui's default fonts lack many symbols (`●`, `✔`, `✕`). They panic in tests and show as boxes in the app. Draw them (`theme::dot`) or use words.
 - `presets_are_readable` checks WCAG contrast for every preset. Render the Settings tab in each theme to PNGs: `HOODEDLAY_SHOTS=<dir> cargo test render_themes -- --ignored`.
 
+## Overlay (`src/overlay/`)
+
+- One process: the overlay is an immediate viewport of the app, so it shares `PriceCheck` and `RunsView` and keeps running while the app window is minimized.
+- glow renderer. glow picks one GL config for every window from the main window's flags, so the main window is created transparent too (it paints an opaque backdrop), or the overlay renders black.
+- Covers the game window, found by title `Path of Exile 2` or Steam class `steam_app_2694490` (`game_window.rs`, polled by `tracker.rs`). It reads only the window's position.
+- Hotkeys via `global-hotkey` (X11 grabs, Win32 `RegisterHotKey`). Price check fires on key release: while a grabbed key is held, X11 sends the keyboard to us, so the Ctrl+C wouldn't reach the game.
+- Hyprland, with no user setup (`hyprland.rs`): registers a runtime window rule through `hyprctl eval` (Lua, 0.53+; `keyword windowrule` before that): float, pin, no focus, no blur/shadow/border. It's re-registered on `configreloaded`. Focus mode lifts `no_focus` with `set_prop`, then gives focus back to the window that had it. Never edit the user's Hyprland config.
+- XWayland with `force_zero_scaling` lays out monitors differently from Hyprland, so don't place the overlay by monitor guesses: follow the game window.
+
 ## Rules from GGG's terms (hard constraints)
 
 - Never read or write game memory, inject code, or inspect network packets.
-- Never automate input. One user keypress may trigger at most one action that reaches the server.
+- Never automate input, with one exception the user approved: the price check hotkey sends one Ctrl+C to the game (`overlay::keys`) to copy the hovered item, the same key the player would press. Nothing else is ever sent. One user keypress may trigger at most one action that reaches the server.
 - Show GGG's required notice somewhere visible: "This product isn't affiliated with or endorsed by Grinding Gear Games in any way."
 - The overlay only displays information. It must not play the game for the user.
 - Don't put OAuth tokens or secrets in logs or the repo. Store tokens in the OS keyring.
@@ -81,7 +90,7 @@ A companion app and in-game overlay for Path of Exile 2, written in Rust with eg
 ## Known issues
 
 - **eframe 0.38 API**: the app trait method is `fn ui(&mut self, ui: &mut egui::Ui, frame)`, not the older `update(ctx, ..)`. Panels use `.show(ui, ..)`.
-- **Linux/Wayland**: the dev machine runs Hyprland. Wayland won't let an app place a window globally or force always-on-top. On Linux, PoE 2 runs through Proton on XWayland. Plan to run the overlay under XWayland (unset `WAYLAND_DISPLAY` so winit falls back to X11), or use Hyprland window rules (pin, float, nofocus).
+- **Linux/Wayland**: the dev machine runs Hyprland. Wayland won't let an app place a window globally or force always-on-top. On Linux, PoE 2 runs through Proton on XWayland, so while the overlay is on, `main` picks winit's X11 backend and the whole app runs on XWayland (restart to change).
 
 ## Commands
 

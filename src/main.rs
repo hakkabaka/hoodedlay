@@ -6,6 +6,7 @@ mod auth;
 mod client_log;
 mod config;
 mod item;
+mod overlay;
 mod price_check;
 mod runs;
 mod runs_view;
@@ -20,6 +21,7 @@ use eframe::egui;
 
 use auth::{Auth, AuthStatus};
 use config::OAuthConfig;
+use overlay::Overlay;
 use price_check::PriceCheck;
 use runs_view::RunsView;
 use settings_view::SettingsView;
@@ -33,14 +35,35 @@ fn main() -> eframe::Result {
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon/hoodedlay.png")) {
         viewport = viewport.with_icon(icon);
     }
-    let options = eframe::NativeOptions {
+    let settings = SettingsView::new();
+    if settings.overlay_enabled() {
+        // glow picks one GL config for every window from the main one's
+        // flags, so the overlay can only be see-through if this is too. The
+        // main window paints an opaque backdrop, so it looks the same.
+        viewport = viewport.with_transparent(true);
+    }
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut options = eframe::NativeOptions {
         viewport,
+        // OpenGL: transparent windows work with it on Windows and X11,
+        // which the overlay needs.
+        renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
+    // Wayland won't let a window place itself, stay on top or let clicks
+    // through, and global hotkeys need X11 too. The game runs on XWayland
+    // (Proton), so the overlay does as well.
+    #[cfg(target_os = "linux")]
+    if settings.overlay_enabled() {
+        options.event_loop_builder = Some(Box::new(|builder| {
+            use winit::platform::x11::EventLoopBuilderExtX11;
+            builder.with_x11();
+        }));
+    }
     eframe::run_native(
         "hoodedlay",
         options,
-        Box::new(|cc| Ok(Box::new(App::new(cc.egui_ctx.clone())))),
+        Box::new(|cc| Ok(Box::new(App::new(cc.egui_ctx.clone(), settings)))),
     )
 }
 
@@ -66,6 +89,7 @@ struct App {
     view: View,
     runs: RunsView,
     settings: SettingsView,
+    overlay: Overlay,
     show_account: bool,
     /// `Err` if the trade client couldn't start.
     price_check: Result<PriceCheck, String>,
@@ -74,7 +98,7 @@ struct App {
 }
 
 impl App {
-    fn new(ctx: egui::Context) -> Self {
+    fn new(ctx: egui::Context, settings: SettingsView) -> Self {
         let repaint_ctx = ctx.clone();
         let account = match OAuthConfig::from_env()
             .and_then(|cfg| Auth::new(cfg, move || repaint_ctx.request_repaint()))
@@ -87,7 +111,8 @@ impl App {
             account,
             view: View::PriceCheck,
             runs: RunsView::new(ctx.clone()),
-            settings: SettingsView::new(),
+            overlay: Overlay::new(&ctx, settings.overlay_enabled()),
+            settings,
             show_account: false,
             price_check: PriceCheck::new(ctx.clone(), contact.as_deref()),
             profile: Arc::new(Mutex::new(None)),
@@ -184,7 +209,13 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn on_exit(&mut self) {
+    /// Transparent, so the overlay viewport shows the game through it. The
+    /// main window paints its backdrop over the whole of itself.
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0; 4]
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // The background saver may still hold the last change.
         self.settings.save_now();
     }
@@ -222,7 +253,7 @@ impl eframe::App for App {
                 }
             },
             View::Runs => self.runs.ui(ui),
-            View::Settings => self.settings.ui(ui),
+            View::Settings => self.settings.ui(ui, Some(&self.overlay)),
         });
 
         let mut open = self.show_account;
@@ -239,6 +270,13 @@ impl eframe::App for App {
                 }
             });
         self.show_account = open;
+
+        self.overlay.ui(
+            &self.ctx.clone(),
+            self.settings.overlay_mut(),
+            self.price_check.as_mut().ok(),
+            &mut self.runs,
+        );
     }
 }
 
