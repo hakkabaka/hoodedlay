@@ -791,6 +791,22 @@ fn parse_iso_utc(s: &str) -> Option<u64> {
 }
 
 #[cfg(test)]
+impl PriceCheck {
+    /// A panel showing `text` parsed against `data`, with no search run.
+    pub(crate) fn parsed_for_test(data: TradeData, text: &str) -> Self {
+        let data = Arc::new(data);
+        let mut panel = Self::with_data(
+            Repaints::new(egui::Context::default()),
+            Arc::new(TradeClient::new(None).unwrap()),
+            Arc::new(Mutex::new(Some(Ok(data.clone())))),
+        );
+        panel.input = text.to_owned();
+        panel.parse_input(&data, false);
+        panel
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

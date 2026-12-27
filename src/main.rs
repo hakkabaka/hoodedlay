@@ -1,5 +1,6 @@
-// Release builds on Windows shouldn't open a console window.
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// Linux on Wayland only (the overlay runs on XWayland, like the game).
+#[cfg(not(target_os = "linux"))]
+compile_error!("hoodedlay supports Linux only");
 
 mod api;
 mod auth;
@@ -7,6 +8,7 @@ mod client_log;
 mod config;
 mod item;
 mod overlay;
+mod pacing;
 mod price_check;
 mod repaint;
 mod runs;
@@ -38,25 +40,26 @@ fn main() -> eframe::Result {
         viewport = viewport.with_icon(icon.clone());
     }
     let settings = SettingsView::new();
-    // Windows can enable the overlay without restarting the app.
-    if cfg!(windows) || settings.overlay_enabled() {
+    if settings.overlay_enabled() {
         // glow picks one GL config for every window from the main one's
         // flags, so the overlay can only be see-through if this is too. The
         // main window paints an opaque backdrop, so it looks the same.
         viewport = viewport.with_transparent(true);
     }
-    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut options = eframe::NativeOptions {
         viewport,
-        // OpenGL: transparent windows work with it on Windows and X11,
-        // which the overlay needs.
+        // OpenGL: transparent windows work with it on X11, which the
+        // overlay needs.
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
+    // A vsync'd swap blocks the one render thread for about a second when
+    // the companion is on a hidden workspace, freezing the overlay too.
+    // Each window paces itself instead (see `pacing`).
+    options.glow_options.vsync = false;
     // Wayland won't let a window place itself, stay on top or let clicks
     // through, and global hotkeys need X11 too. The game runs on XWayland
     // (Proton), so the overlay does as well.
-    #[cfg(target_os = "linux")]
     if settings.overlay_enabled() {
         options.event_loop_builder = Some(Box::new(|builder| {
             use winit::platform::x11::EventLoopBuilderExtX11;
@@ -118,6 +121,7 @@ struct App {
     show_account: bool,
     profile: Shared<Result<api::Profile, String>>,
     ctx: egui::Context,
+    pacer: pacing::Pacer,
 }
 
 impl App {
@@ -152,6 +156,7 @@ impl App {
             show_account: false,
             profile: Arc::new(Mutex::new(None)),
             ctx,
+            pacer: Default::default(),
         }
     }
 
@@ -260,6 +265,7 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.pacer.wait();
         let shared = self.views.clone();
         let mut views = shared.lock().unwrap();
         let restyled = views.settings.sync(&self.ctx);

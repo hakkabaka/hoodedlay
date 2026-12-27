@@ -313,19 +313,6 @@ fn steam_game(steam_root: PathBuf) -> PathBuf {
     log_in(steam_root.join("steamapps").join("common").join("Path of Exile 2"))
 }
 
-#[cfg(windows)]
-fn candidates() -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    for var in ["ProgramFiles(x86)", "ProgramFiles"] {
-        if let Some(pf) = std::env::var_os(var).map(PathBuf::from) {
-            out.push(steam_game(pf.join("Steam")));
-            out.push(log_in(pf.join("Grinding Gear Games").join("Path of Exile 2")));
-        }
-    }
-    out
-}
-
-#[cfg(target_os = "linux")]
 fn candidates() -> Vec<PathBuf> {
     let Some(base) = directories::BaseDirs::new() else {
         return Vec::new();
@@ -344,11 +331,6 @@ fn candidates() -> Vec<PathBuf> {
                 .join("Steam"),
         ),
     ]
-}
-
-#[cfg(not(any(windows, target_os = "linux")))]
-fn candidates() -> Vec<PathBuf> {
-    Vec::new()
 }
 
 #[cfg(test)]

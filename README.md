@@ -1,6 +1,11 @@
 # hoodedlay
 
-A companion app for Path of Exile 2, written in Rust with [egui](https://github.com/emilk/egui). Runs on Windows and Linux.
+A companion app for Path of Exile 2, written in Rust with [egui](https://github.com/emilk/egui), for **Linux on Wayland**.
+
+## Supported systems
+
+- **Linux with a Wayland compositor**, Hyprland first: the overlay sets itself up there with no configuration. The game runs through Proton on XWayland, and so does the overlay.
+- Windows is no longer supported, and there are no Windows builds.
 
 ## Features
 
@@ -15,7 +20,7 @@ A companion app for Path of Exile 2, written in Rust with [egui](https://github.
 
 ## In-game overlay
 
-The overlay follows the game window. Clicks pass through to the game until you enter focus mode. You can change or clear each shortcut in **Settings → Overlay**. On Linux the overlay uses X11 or XWayland. Restart the app after switching the overlay on or off.
+The overlay follows the game window. Clicks pass through to the game until you enter focus mode. You can change or clear each shortcut in **Settings → Overlay**. The overlay runs on XWayland, like the game. Restart the app after switching the overlay on or off.
 
 | Default shortcut | Action |
 |---|---|
@@ -26,17 +31,15 @@ The overlay follows the game window. Clicks pass through to the game until you e
 
 ## Download
 
-Prebuilt binaries for Linux and Windows are on the [Releases](https://github.com/hakkabaka/hoodedlay/releases) page. Every change merged into `main` publishes a new release.
+Prebuilt Linux binaries are on the [Releases](https://github.com/hakkabaka/hoodedlay/releases) page. Every change merged into `main` publishes a new release.
 
-**Linux**: extract the archive, then run the installer. It puts the app in `~/.local/bin` and adds it to your app launcher. No root is needed.
+Extract the archive, then run the installer. It puts the app in `~/.local/bin` and adds it to your app launcher. No root is needed.
 
 ```sh
 tar xzf hoodedlay-linux-x86_64.tar.gz
 ./hoodedlay-linux-x86_64/install.sh              # install, or update
 ./hoodedlay-linux-x86_64/install.sh --uninstall  # remove (keeps your settings and history)
 ```
-
-**Windows**: extract the zip and run `hoodedlay.exe`.
 
 ## Build and run
 
@@ -69,7 +72,7 @@ Nothing personal is stored in the project folder:
 - Run history: `<data dir>/hoodedlay/runs.sqlite`
 - Trade data cache: `<cache dir>/hoodedlay/trade/`
 
-On Linux these are `~/.config`, `~/.local/share` and `~/.cache`. On Windows they're under `%APPDATA%` and `%LOCALAPPDATA%`.
+These are `~/.config`, `~/.local/share` and `~/.cache` unless the XDG variables say otherwise.
 
 ## Development
 

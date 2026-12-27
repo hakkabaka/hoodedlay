@@ -3,13 +3,10 @@
 //! hotkey press, never otherwise. It's the same key the player would press,
 //! and it doesn't reach GGG's servers.
 //!
-//! X11 XTEST on Linux (the game runs on XWayland, so it receives it),
-//! `SendInput` on Windows.
+//! X11 XTEST (the game runs on XWayland, so it receives it).
 
-#[cfg(any(target_os = "linux", windows))]
 const FOCUS_ERROR: &str = "Focus Path of Exile 2 and try again.";
 
-#[cfg(target_os = "linux")]
 mod imp {
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::{ConnectionExt, KEY_PRESS_EVENT, KEY_RELEASE_EVENT, Keycode};
@@ -68,57 +65,6 @@ mod imp {
         // Wait for the server to process the events before the connection closes.
         conn.get_input_focus().map_err(|e| err(&e))?.reply().map_err(|e| err(&e))?;
         Ok(())
-    }
-}
-
-#[cfg(windows)]
-mod imp {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_CONTROL,
-    };
-
-    const VK_C: u16 = 0x43;
-
-    fn key(vk: u16, up: bool) -> INPUT {
-        INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: if up { KEYEVENTF_KEYUP } else { 0 }, time: 0, dwExtraInfo: 0 },
-            },
-        }
-    }
-
-    pub fn send_copy() -> Result<(), String> {
-        // SAFETY: plain Win32 calls; `inputs` is a valid array for the
-        // length passed, and `cbsize` is the size of one element.
-        unsafe {
-            let ctrl_held = GetAsyncKeyState(i32::from(VK_CONTROL)) as u16 & 0x8000 != 0;
-            let mut inputs = Vec::new();
-            if !ctrl_held {
-                inputs.push(key(VK_CONTROL, false));
-            }
-            inputs.extend([key(VK_C, false), key(VK_C, true)]);
-            if !ctrl_held {
-                inputs.push(key(VK_CONTROL, true));
-            }
-            let finder = crate::overlay::game_window::Finder::new().ok_or(super::FOCUS_ERROR)?;
-            if !finder.focused() {
-                return Err(super::FOCUS_ERROR.into());
-            }
-            let sent = SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32);
-            if sent as usize == inputs.len() {
-                Ok(())
-            } else {
-                Err("Windows blocked the copy keystroke (is the game running as administrator?)".into())
-            }
-        }
-    }
-}
-
-#[cfg(not(any(target_os = "linux", windows)))]
-mod imp {
-    pub fn send_copy() -> Result<(), String> {
-        Err("copying from the game isn't supported on this system".into())
     }
 }
 

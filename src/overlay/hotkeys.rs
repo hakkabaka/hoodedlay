@@ -1,6 +1,5 @@
 //! System-wide hotkeys, so the overlay reacts while the game has focus.
-//! X11 key grabs on Linux (XWayland), `RegisterHotKey` on Windows, both via
-//! `global-hotkey`.
+//! X11 key grabs (XWayland) via `global-hotkey`.
 //!
 //! Each press maps to one [`Action`]; key repeat is off, so holding a key
 //! still gives one action (GGG: one keypress, at most one server request).
@@ -40,8 +39,7 @@ impl Action {
 }
 
 pub struct Hotkeys {
-    /// Must stay on the thread that made it: on Windows it owns a hidden
-    /// window on the UI thread's message loop.
+    /// Kept on the main thread that made it (see CLAUDE.md).
     manager: GlobalHotKeyManager,
     events: Events,
     /// What was asked for, to re-register only on change.

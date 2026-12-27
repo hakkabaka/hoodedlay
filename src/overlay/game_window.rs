@@ -7,7 +7,6 @@ pub type Geometry = [i32; 4];
 
 pub const TITLE: &str = "Path of Exile 2";
 /// The game under Steam/Proton: `steam_app_<app id>`.
-#[cfg(target_os = "linux")]
 pub const STEAM_CLASS: &str = "steam_app_2694490";
 /// Smaller than this is a launcher or splash, not the game.
 const MIN_SIZE: i32 = 400;
@@ -16,7 +15,6 @@ fn plausible(g: Geometry) -> bool {
     g[2] >= MIN_SIZE && g[3] >= MIN_SIZE
 }
 
-#[cfg(target_os = "linux")]
 mod imp {
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, MapState, Window};
@@ -153,96 +151,7 @@ mod imp {
     }
 }
 
-#[cfg(windows)]
-mod imp {
-    use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
-    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, GetClientRect, GetForegroundWindow, IsIconic, IsWindowVisible};
-
-    use super::{Geometry, TITLE, plausible};
-
-    pub struct Finder {
-        title: Vec<u16>,
-    }
-
-    impl Finder {
-        pub fn new() -> Option<Self> {
-            Some(Self { title: TITLE.encode_utf16().chain(Some(0)).collect() })
-        }
-
-        /// The window's client area, in physical pixels (winit makes the
-        /// process per-monitor DPI aware).
-        pub fn find(&mut self) -> Option<Geometry> {
-            self.window().map(|(_, geometry)| geometry)
-        }
-
-        pub fn focused(&self) -> bool {
-            let Some((game, _)) = self.window() else { return false };
-            // SAFETY: returns the foreground top-level window or null.
-            unsafe { GetForegroundWindow() == game }
-        }
-
-        fn window(&self) -> Option<(HWND, Geometry)> {
-            // SAFETY: `title` is NUL-terminated UTF-16 that outlives the call;
-            // the other calls get a window handle Windows just gave us and
-            // valid, writable out-parameters.
-            unsafe {
-                let hwnd = FindWindowW(std::ptr::null(), self.title.as_ptr());
-                if hwnd.is_null() || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
-                    return None;
-                }
-                let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-                if GetClientRect(hwnd, &mut r) == 0 {
-                    return None;
-                }
-                let mut p = POINT { x: 0, y: 0 };
-                if ClientToScreen(hwnd, &mut p) == 0 {
-                    return None;
-                }
-                let g = [p.x, p.y, r.right - r.left, r.bottom - r.top];
-                plausible(g).then_some((hwnd, g))
-            }
-        }
-    }
-}
-
-#[cfg(not(any(target_os = "linux", windows)))]
-mod imp {
-    use super::Geometry;
-
-    pub struct Finder;
-
-    impl Finder {
-        pub fn new() -> Option<Self> {
-            None
-        }
-
-        pub fn find(&mut self) -> Option<Geometry> {
-            None
-        }
-    }
-}
-
 pub use imp::Finder;
-
-/// Gives the game keyboard focus again after focus mode. Windows only: on
-/// Hyprland the overlay hands focus back itself, and elsewhere on X11 the
-/// player clicks the game.
-#[cfg(windows)]
-pub fn focus_game() {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, SetForegroundWindow};
-    let title: Vec<u16> = TITLE.encode_utf16().chain(Some(0)).collect();
-    // SAFETY: `title` is NUL-terminated UTF-16 that outlives both calls.
-    unsafe {
-        let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
-        if !hwnd.is_null() {
-            SetForegroundWindow(hwnd);
-        }
-    }
-}
-
-#[cfg(not(windows))]
-pub fn focus_game() {}
 
 #[cfg(test)]
 mod tests {

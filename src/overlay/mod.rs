@@ -11,13 +11,12 @@
 //! It covers the game window, following it when it moves, or the monitor
 //! if the game isn't open.
 //!
-//! On Linux it needs X11 (XWayland); `main` picks the X11 backend while the
+//! It needs X11 (XWayland); `main` picks the X11 backend while the
 //! overlay is on. On Hyprland it registers its own window rule (see
 //! [`hyprland`]), so it works with no setup.
 
 mod game_window;
 pub mod hotkeys;
-#[cfg(target_os = "linux")]
 mod hyprland;
 mod keys;
 mod tracker;
@@ -26,7 +25,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::Views;
 use eframe::egui::{
-    self, Id, Pos2, Rect, Stroke, Vec2, ViewportBuilder, ViewportCommand, ViewportId,
+    self, Id, Pos2, Rect, Vec2, ViewportBuilder, ViewportCommand, ViewportId,
 };
 
 use crate::price_check::PriceCheck;
@@ -49,7 +48,6 @@ pub(crate) fn viewport_id() -> ViewportId {
 pub struct Overlay {
     hotkeys: Result<Hotkeys, String>,
     tracker: Option<GameTracker>,
-    #[cfg(target_os = "linux")]
     hyprland: hyprland::Session,
     /// On Hyprland the compositor places the window: the builder keeps the
     /// geometry it opened with, so egui never fights the placement worker.
@@ -59,25 +57,22 @@ pub struct Overlay {
 pub(crate) struct Panels {
     show_price: bool,
     focus: bool,
-    #[cfg(target_os = "linux")]
     hyprland: hyprland::Session,
     /// Serialize enter/leave operations on one compositor worker.
-    #[cfg(target_os = "linux")]
     focus_worker: Option<std::sync::mpsc::Sender<bool>>,
+    pacer: crate::pacing::Pacer,
 }
 
 impl Overlay {
     /// `enabled`: the overlay is on at start. On Hyprland its window rule
     /// is registered then, before the window opens.
-    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
     pub fn new(ctx: &egui::Context, enabled: bool) -> Self {
         let wake = ctx.clone();
         let hotkeys = Hotkeys::new(move || wake.request_repaint_of(viewport_id()));
         Self {
             hotkeys,
             tracker: None,
-            #[cfg(target_os = "linux")]
-            hyprland: if enabled { hyprland::setup() } else { hyprland::Session::none() },
+                    hyprland: if enabled { hyprland::setup() } else { hyprland::Session::none() },
             opened_at: None,
         }
     }
@@ -118,16 +113,13 @@ impl Overlay {
         }
         // A custom rectangle never needs game-window discovery.
         let follow = custom_area(settings).is_none();
-        #[cfg(target_os = "linux")]
-        self.hyprland.set_follow(follow);
+            self.hyprland.set_follow(follow);
         if settings.enabled && follow {
             self.tracker.get_or_insert_with(|| {
                 let wake = ctx.clone();
-                #[cfg(target_os = "linux")]
-                let hyprland = self.hyprland.clone();
+                            let hyprland = self.hyprland.clone();
                 GameTracker::spawn(move || {
-                    #[cfg(target_os = "linux")]
-                    hyprland.nudge();
+                                    hyprland.nudge();
                     wake.request_repaint_of(ViewportId::ROOT);
                 })
             });
@@ -164,7 +156,7 @@ impl Overlay {
             .with_taskbar(false)
             // On X11 a fixed-size window gets min = max size hints, and
             // Hyprland then refuses to resize it over the game.
-            .with_resizable(cfg!(target_os = "linux"))
+            .with_resizable(true)
             .with_position(area.min)
             .with_inner_size(area.size())
             .with_mouse_passthrough(!panels.focus);
@@ -175,6 +167,7 @@ impl Overlay {
         ctx.show_viewport_deferred(viewport_id(), builder, move |ui, _| {
             let Some(shared) = weak.upgrade() else { return };
             let mut views = shared.lock().unwrap();
+            views.panels.pacer.wait();
             views.update_price();
             let Views { settings, price_check, panels, runs } = &mut *views;
             let prefs = settings.overlay_mut();
@@ -207,10 +200,9 @@ impl Panels {
         Self {
             show_price: false,
             focus: false,
-            #[cfg(target_os = "linux")]
-            hyprland: _overlay.hyprland.clone(),
-            #[cfg(target_os = "linux")]
-            focus_worker: None,
+                    hyprland: _overlay.hyprland.clone(),
+                    focus_worker: None,
+            pacer: Default::default(),
         }
     }
 
@@ -257,16 +249,14 @@ impl Panels {
         // Done and Escape run in the child. Restore click-through immediately,
         // even while the parent is minimized and throttled.
         ctx.send_viewport_cmd_to(viewport_id(), ViewportCommand::MousePassthrough(!on));
-        #[cfg(target_os = "linux")]
-        if self.hyprland.status() == hyprland::Status::Applied {
+            if self.hyprland.status() == hyprland::Status::Applied {
             let worker = self.focus_worker.get_or_insert_with(hyprland::focus_worker);
             let _ = worker.send(on);
             return;
         }
+        // Elsewhere on X11 the player clicks the game to give it focus back.
         if on {
             ctx.send_viewport_cmd_to(viewport_id(), ViewportCommand::Focus);
-        } else {
-            game_window::focus_game();
         }
     }
 
@@ -354,14 +344,8 @@ impl Panels {
 }
 
 impl Overlay {
-    #[cfg(target_os = "linux")]
     fn compositor_places(&self) -> bool {
         self.hyprland.places_overlay()
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    fn compositor_places(&self) -> bool {
-        false
     }
 
     /// Where the overlay goes, in points: the area set in Settings, else
@@ -421,8 +405,11 @@ fn panel(
     let size = place.size.map_or(place.default_size, |[w, h]| egui::vec2(w, h));
     let style = ctx.global_style();
     let mut frame = egui::Frame::window(&style);
+    frame.stroke.width = frame.stroke.width.max(1.0);
+    // The same width in both modes, so the outline doesn't change the
+    // panel's outer size (which is what gets saved).
     if focus {
-        frame = frame.stroke(Stroke::new(2.0, style.visuals.selection.stroke.color));
+        frame.stroke.color = style.visuals.selection.stroke.color;
     }
     let window = egui::Window::new(title)
         .id(Id::unique(("overlay-panel", title)))
@@ -437,9 +424,7 @@ fn panel(
     };
 
     let mut close = false;
-    let mut content = size;
     let shown = window.show(ctx, |ui| {
-        content = ui.max_rect().size();
         ui.horizontal(|ui| {
             ui.strong(title);
             if focus {
@@ -449,14 +434,20 @@ fn panel(
             }
         });
         ui.separator();
-        egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, add);
+        // Both ways: wide content (long mod names in the filters) scrolls
+        // instead of widening the panel past the size the user gave it.
+        egui::ScrollArea::both().auto_shrink([false; 2]).show(ui, add);
     });
     if focus
         && let Some(r) = shown
         && !ctx.input(|i| i.pointer.any_down())
     {
-        let new_pos = [r.response.rect.min.x.round(), r.response.rect.min.y.round()];
-        let new_size = [content.x.round(), content.y.round()];
+        // The outer rect: `default_size` and `fixed_size` take the outer
+        // size (frame margins included), so saving the content size would
+        // shrink the panel each time it's loaded.
+        let rect = r.response.rect;
+        let new_pos = [rect.min.x.round(), rect.min.y.round()];
+        let new_size = [rect.width().round(), rect.height().round()];
         if *place.pos != Some(new_pos) {
             *place.pos = Some(new_pos);
         }
@@ -473,9 +464,7 @@ impl Overlay {
         ui.heading("Overlay");
         ui.add_space(4.0);
         ui.checkbox(&mut s.enabled, "Show the in-game overlay");
-        if cfg!(target_os = "linux") {
-            ui.weak("On Linux the overlay runs the app under X11 (XWayland), like the game. Restart after turning it on or off.");
-        }
+        ui.weak("The overlay runs the app under X11 (XWayland), like the game. Restart after turning it on or off.");
         ui.label(
             "Price check: hover an item in game and press the price check hotkey. hoodedlay presses Ctrl+C in the \
              game to copy the item (the only key it ever sends), then searches once. Press it on another item \
@@ -495,8 +484,7 @@ impl Overlay {
                 ui.weak("The game isn't open: the overlay covers this window's monitor until it is.");
             }
         }
-        #[cfg(target_os = "linux")]
-        match &self.hyprland.status() {
+            match &self.hyprland.status() {
             hyprland::Status::NotHyprland => {}
             hyprland::Status::Applied => {
                 ui.weak("Hyprland: the overlay set up its own window rule (floating, pinned, no focus, no blur).");
@@ -701,6 +689,90 @@ mod tests {
         let shrunk = saved.lock().unwrap().runs_size.unwrap();
         eprintln!("shrunk {shrunk:?}");
         assert_eq!(shrunk, [after[0] - 60.0, after[1] - 40.0]);
+    }
+
+    #[test]
+    fn saved_size_is_stable_and_wide_content_scrolls() {
+        let wide = "a very long mod line that is much wider than the panel ".repeat(4);
+        let mut harness = egui_kittest::Harness::builder().with_size([1200.0, 800.0]).build_ui_state(
+            |ui, (settings, focus): &mut (OverlaySettings, bool)| {
+                let place = Place {
+                    pos: &mut settings.price_pos,
+                    size: &mut settings.price_size,
+                    default_pos: egui::pos2(50.0, 50.0),
+                    default_size: PRICE_SIZE,
+                };
+                panel(ui.ctx(), "Price check", place, *focus, |ui| {
+                    ui.add(egui::Label::new(&wide).wrap_mode(egui::TextWrapMode::Extend));
+                });
+            },
+            (OverlaySettings::default(), true),
+        );
+        harness.run();
+        let size = || harness.state().0.price_size;
+        assert_eq!(size(), Some([PRICE_SIZE.x, PRICE_SIZE.y]));
+        // Out of focus mode and back, as when the settings are loaded again.
+        harness.state_mut().1 = false;
+        harness.run();
+        harness.state_mut().1 = true;
+        harness.run();
+        assert_eq!(harness.state().0.price_size, Some([PRICE_SIZE.x, PRICE_SIZE.y]));
+    }
+
+    /// Frame cost of the price panel in focus mode while it's dragged, with
+    /// the filters closed and open. Needs the trade data cache.
+    /// `cargo test --release overlay_frame_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn overlay_frame_cost() {
+        let dir = directories::ProjectDirs::from("", "", "hoodedlay").unwrap().cache_dir().join("trade");
+        let read = |n: &str| std::fs::read_to_string(dir.join(format!("{n}.json"))).unwrap();
+        let data = crate::trade::data::TradeData::from_json(&read("leagues"), &read("stats"), &read("items"), &read("static")).unwrap();
+        let text = "Item Class: Body Armours\nRarity: Rare\nGale Shell\nSovereign Armour\n--------\nArmour: 1200\n--------\n\
+                    Item Level: 82\n--------\n+120 to maximum Life\n+40% to Fire Resistance\n+35% to Cold Resistance\n\
+                    +28% to Lightning Resistance\n+15% to Chaos Resistance\n80% increased Armour\n+25 to Strength\n\
+                    30% increased Stun Threshold\n";
+        let price = crate::price_check::PriceCheck::parsed_for_test(data, text);
+        let mut settings = OverlaySettings::default();
+        let palette = crate::theme::BaseTheme::Iron.palette();
+        let mut harness = egui_kittest::Harness::builder().with_size([1920.0, 1080.0]).with_accessibility_check(false).build_ui_state(
+            |ui, (price, settings): &mut (crate::price_check::PriceCheck, OverlaySettings)| {
+                palette.apply(ui.ctx(), true);
+                let place = Place {
+                    pos: &mut settings.price_pos,
+                    size: &mut settings.price_size,
+                    default_pos: egui::pos2(400.0, 90.0),
+                    default_size: PRICE_SIZE,
+                };
+                panel(ui.ctx(), "Price check", place, true, |ui| price.overlay_ui(ui, "Ctrl+D"));
+            },
+            (price, settings.clone()),
+        );
+        harness.run();
+        let measure = |harness: &mut egui_kittest::Harness<_>, label: &str| {
+            let start = egui::pos2(420.0, 100.0);
+            harness.hover_at(start);
+            harness.step();
+            harness.drag_at(start);
+            harness.step();
+            let n = 200;
+            let t = std::time::Instant::now();
+            for i in 0..n {
+                harness.hover_at(start + egui::vec2(i as f32 % 100.0, 0.0));
+                harness.step();
+            }
+            let per = t.elapsed() / n;
+            harness.drop_at(start);
+            harness.run();
+            eprintln!("{label}: {per:?} per frame");
+        };
+        measure(&mut harness, "filters closed");
+        use egui_kittest::kittest::Queryable;
+        harness.get_by_label("Filters").click();
+        harness.run();
+        measure(&mut harness, "filters open");
+        settings = harness.state().1.clone();
+        eprintln!("saved {:?} {:?}", settings.price_pos, settings.price_size);
     }
 
     /// Renders the Overlay settings section to a PNG, for eyeballing.

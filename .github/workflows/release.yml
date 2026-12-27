@@ -1,5 +1,5 @@
 # Every push to main (a merged PR or a direct push) is linted, tested, built
-# for Linux and Windows, and published as a GitHub release. Pull requests
+# for Linux, and published as a GitHub release. Pull requests
 # get the same checks and builds, but no release.
 #
 # Release tags look like v0.1.0-build.42: the version from Cargo.toml plus
@@ -49,15 +49,10 @@ jobs:
             os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             exe: hoodedlay
-          - name: windows-x86_64
-            os: windows-latest
-            target: x86_64-pc-windows-msvc
-            exe: hoodedlay.exe
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - name: Linux build dependencies
-        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y pkg-config libfontconfig1-dev libxkbcommon-dev libwayland-dev
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -65,14 +60,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
-      - name: Test Windows-specific code
-        if: runner.os == 'Windows'
-        run: cargo test --locked --target ${{ matrix.target }}
       - run: cargo build --release --locked --target ${{ matrix.target }}
 
       # The archive carries the README and the font licences (the OFL asks
-      # for them to travel with the embedded fonts). Linux also gets
-      # install.sh and the icon for the desktop entry.
+      # for them to travel with the embedded fonts), install.sh and the
+      # icon for the desktop entry.
       - name: Package
         shell: bash
         run: |
@@ -81,17 +73,10 @@ jobs:
           cp "target/${{ matrix.target }}/release/${{ matrix.exe }}" "$dir/"
           cp README.md "$dir/"
           cp assets/fonts/*-OFL.txt "$dir/licenses/"
-          if [ "$RUNNER_OS" = "Linux" ]; then
-            install -m755 packaging/linux/install.sh "$dir/"
-            cp assets/icon/hoodedlay.svg "$dir/"
-          fi
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            7z a "$dir.zip" "$dir" > /dev/null
-            echo "ASSET=$dir.zip" >> "$GITHUB_ENV"
-          else
-            tar czf "$dir.tar.gz" "$dir"
-            echo "ASSET=$dir.tar.gz" >> "$GITHUB_ENV"
-          fi
+          install -m755 packaging/linux/install.sh "$dir/"
+          cp assets/icon/hoodedlay.svg "$dir/"
+          tar czf "$dir.tar.gz" "$dir"
+          echo "ASSET=$dir.tar.gz" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.name }}

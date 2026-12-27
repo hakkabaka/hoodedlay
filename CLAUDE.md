@@ -4,10 +4,11 @@ A companion app and in-game overlay for Path of Exile 2, written in Rust with eg
 
 ## Supported systems
 
-- **Windows** and **Linux** (X11 and Wayland). Both are first-class: every feature must work on both.
-- Use cross-platform crates, and keep OS-specific code behind `#[cfg(windows)]` / `#[cfg(target_os = "linux")]` in small, isolated modules.
-- Platform services in use: OS keyring for secrets (Windows Credential Manager, Linux Secret Service), system browser for OAuth, loopback HTTP for the OAuth redirect.
-- Never assume a path layout, path separator or shell. Get config and data directories from the OS, not hardcoded paths.
+- **Linux on Wayland only**, Hyprland first (the dev machine runs it). Windows support was dropped (2026-12-27) and its code removed; `main.rs` refuses to compile for any other OS. Don't add `#[cfg]` platform branches.
+- The game runs through Proton on XWayland, so the overlay runs on XWayland too (winit's X11 backend). Other Wayland compositors should work where XWayland does, but only Hyprland gets automatic setup (`hyprland.rs`).
+- Keep compositor-specific code in small, isolated modules.
+- Platform services in use: Secret Service keyring for secrets, system browser for OAuth, loopback HTTP for the OAuth redirect.
+- Never hardcode a path layout. Get config and data directories from the OS (XDG), not hardcoded paths.
 
 ## Architecture
 
@@ -75,8 +76,9 @@ A companion app and in-game overlay for Path of Exile 2, written in Rust with eg
 
 - The overlay uses a deferred egui viewport in the same process. Its input and repaints run independently of the companion window. Both callbacks share `Views` on the event loop. Keep native hotkey registration on the main thread and route hotkey events to the overlay viewport.
 - glow renderer. glow picks one GL config for every window from the main window's flags, so the main window is created transparent too (it paints an opaque backdrop), or the overlay renders black.
+- No vsync (`pacing.rs`). eframe draws every viewport on one thread, and under XWayland a vsync'd swap of a window Hyprland isn't showing blocks for about 1 s. The companion is usually on another workspace, so each companion repaint froze the overlay. Each viewport calls `Pacer::wait` at the start of its frame instead (capped at about 144 fps).
 - Covers the game window, found by title `Path of Exile 2` or Steam class `steam_app_2694490` (`game_window.rs`, polled by `tracker.rs`). The copy shortcut also verifies foreground focus before sending Ctrl+C.
-- Hotkeys via `global-hotkey` (X11 grabs, Win32 `RegisterHotKey`). Price check fires on key release: while a grabbed key is held, X11 sends the keyboard to us, so the Ctrl+C wouldn't reach the game.
+- Hotkeys via `global-hotkey` (X11 grabs). Price check fires on key release: while a grabbed key is held, X11 sends the keyboard to us, so the Ctrl+C wouldn't reach the game.
 - Hyprland, with no user setup (`hyprland.rs`): registers a runtime window rule through an `eval` request on the IPC socket (Lua, 0.53+; `keyword windowrule` before that): float, pin, no focus, no blur/shadow/border. It's re-registered on `configreloaded`. Focus mode lifts `no_focus` with `set_prop`, then gives focus back to the window that had it. Never edit the user's Hyprland config.
 - Hyprland ignores the position an XWayland window asks for (a new float opens on the focused monitor; a pinned one follows workspace switches), so `hyprland.rs` places the overlay itself: it moves it to the game's workspace and Hyprland geometry on window events, on tracker changes, and every 2 s, through the IPC socket (not `hyprctl` processes). Meanwhile the egui builder keeps its opening geometry. The overlay is resizable on Linux, because a fixed-size X11 window gets min = max size hints that block Hyprland's resize.
 - XWayland with `force_zero_scaling` lays out monitors differently from Hyprland, so don't place the overlay by monitor guesses: follow the game window.

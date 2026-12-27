@@ -1,5 +1,4 @@
-//! Token persistence in the OS secure store (Secret Service on Linux,
-//! Keychain on macOS, Credential Manager on Windows).
+//! Token persistence in the OS secure store (Secret Service).
 //!
 //! There is deliberately no plaintext fallback: if the keyring is
 //! unavailable, the session lives in memory only.
