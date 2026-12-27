@@ -106,6 +106,9 @@ impl Overlay {
     ) {
         if let Some(p) = price.as_deref_mut() {
             p.update();
+            if p.take_close() {
+                self.show_price = false;
+            }
         }
         if let Ok(h) = &mut self.hotkeys {
             if settings.enabled {
@@ -122,14 +125,17 @@ impl Overlay {
         let actions = self.hotkeys.as_ref().map(Hotkeys::poll).unwrap_or_default();
         for action in actions {
             match action {
+                // In focus mode the overlay has the keyboard, so the copy
+                // keystroke wouldn't reach the game: the key just closes an
+                // open panel.
+                Action::PriceCheck if self.focus => self.show_price = !self.show_price,
+                // With the panel open, a new item updates it and the item
+                // it already shows closes it (no search then).
                 Action::PriceCheck => {
+                    let open = self.show_price;
                     self.show_price = true;
-                    // In focus mode the overlay has the keyboard, so the
-                    // copy keystroke wouldn't reach the game.
-                    if !self.focus
-                        && let Some(p) = price.as_deref_mut()
-                    {
-                        p.hotkey_check(keys::send_copy);
+                    if let Some(p) = price.as_deref_mut() {
+                        p.hotkey_check(keys::send_copy, open);
                     }
                 }
                 Action::ToggleRuns => settings.runs_visible = !settings.runs_visible,
@@ -366,7 +372,8 @@ impl Overlay {
         }
         ui.label(
             "Price check: hover an item in game and press the price check hotkey. hoodedlay presses Ctrl+C in the \
-             game to copy the item (the only key it ever sends), then searches once.",
+             game to copy the item (the only key it ever sends), then searches once. Press it on another item \
+             to update the panel, or on the same item again to close it.",
         );
         ui.label(
             "The overlay only displays while you play: clicks go to the game. Press the focus mode hotkey to click, \
