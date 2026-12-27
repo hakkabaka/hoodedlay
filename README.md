@@ -11,7 +11,17 @@ A companion app for Path of Exile 2, written in Rust with [egui](https://github.
 
 ## Download
 
-Prebuilt binaries for Linux and Windows are on the Releases page. Every change merged into `main` publishes a new release.
+Prebuilt binaries for Linux and Windows are on the [Releases](https://github.com/hakkabaka/hoodedlay/releases) page. Every change merged into `main` publishes a new release.
+
+**Linux**: extract the archive, then run the installer. It puts the app in `~/.local/bin` and adds it to your app launcher. No root is needed.
+
+```sh
+tar xzf hoodedlay-linux-x86_64.tar.gz
+./hoodedlay-linux-x86_64/install.sh              # install, or update
+./hoodedlay-linux-x86_64/install.sh --uninstall  # remove (keeps your settings and history)
+```
+
+**Windows**: extract the zip and run `hoodedlay.exe`.
 
 ## Build and run
 

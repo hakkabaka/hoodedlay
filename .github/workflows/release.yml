@@ -27,7 +27,7 @@ jobs:
     name: Lint and test
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Linux build dependencies
         run: sudo apt-get update && sudo apt-get install -y pkg-config libfontconfig1-dev libxkbcommon-dev libwayland-dev
       - uses: dtolnay/rust-toolchain@stable
@@ -55,7 +55,7 @@ jobs:
             exe: hoodedlay.exe
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Linux build dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y pkg-config libfontconfig1-dev libxkbcommon-dev libwayland-dev
@@ -67,8 +67,9 @@ jobs:
           key: ${{ matrix.target }}
       - run: cargo build --release --locked --target ${{ matrix.target }}
 
-      # The archive carries the README and the font licences: the OFL asks
-      # for them to travel with the (embedded) fonts.
+      # The archive carries the README and the font licences (the OFL asks
+      # for them to travel with the embedded fonts). Linux also gets
+      # install.sh and the icon for the desktop entry.
       - name: Package
         shell: bash
         run: |
@@ -77,6 +78,10 @@ jobs:
           cp "target/${{ matrix.target }}/release/${{ matrix.exe }}" "$dir/"
           cp README.md "$dir/"
           cp assets/fonts/*-OFL.txt "$dir/licenses/"
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            install -m755 packaging/linux/install.sh "$dir/"
+            cp packaging/linux/hoodedlay.svg "$dir/"
+          fi
           if [ "$RUNNER_OS" = "Windows" ]; then
             7z a "$dir.zip" "$dir" > /dev/null
             echo "ASSET=$dir.zip" >> "$GITHUB_ENV"
@@ -84,7 +89,7 @@ jobs:
             tar czf "$dir.tar.gz" "$dir"
             echo "ASSET=$dir.tar.gz" >> "$GITHUB_ENV"
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.name }}
           path: ${{ env.ASSET }}
@@ -98,16 +103,16 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Version
         run: |
           version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
           echo "TAG=v${version}-build.${{ github.run_number }}" >> "$GITHUB_ENV"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ env.TAG }}
           name: hoodedlay ${{ env.TAG }}
