@@ -126,6 +126,11 @@ impl TradeData {
     }
 
     /// Longest known base type contained in a magic item's name.
+    /// Whether the trade site knows this stat id.
+    pub fn has_stat(&self, id: &str) -> bool {
+        self.stats.values().flatten().any(|s| s.id == id)
+    }
+
     pub fn find_base(&self, type_line: &str) -> Option<&str> {
         self.bases
             .iter()
@@ -178,7 +183,8 @@ pub(crate) mod tests {
         TradeData::from_json(
             r##"{"result":[{"id":"Conquerors of Wraeclast","realm":"poe2"},{"id":"HC Conquerors of Wraeclast","realm":"poe2"},{"id":"Standard","realm":"poe2"}]}"##,
             r##"{"result":[
-                {"id":"pseudo","entries":[{"id":"pseudo.pseudo_total_life","text":"+# total maximum Life"}]},
+                {"id":"pseudo","entries":[{"id":"pseudo.pseudo_total_life","text":"+# total maximum Life"},
+                    {"id":"pseudo.pseudo_total_elemental_resistance","text":"+#% total Elemental Resistance"}]},
                 {"id":"explicit","entries":[
                     {"id":"explicit.stat_1","text":"# to maximum Mana"},
                     {"id":"explicit.stat_2","text":"#% to Cold Resistance"},
@@ -186,6 +192,9 @@ pub(crate) mod tests {
                     {"id":"explicit.stat_4","text":"#% increased Armour"},
                     {"id":"explicit.stat_4l","text":"#% increased Armour (Local)"},
                     {"id":"explicit.stat_5","text":"Adds # to # Lightning Damage"},
+                    {"id":"explicit.stat_9","text":"#% to Fire Resistance"},
+                    {"id":"explicit.stat_10","text":"# to maximum Life"},
+                    {"id":"explicit.stat_11","text":"#% to Critical Hit Chance"},
                     {"id":"explicit.stat_6","text":"Ignites you inflict spread to other Enemies that\nstay within 1.5 metres for 0.5 seconds"}
                 ]},
                 {"id":"implicit","entries":[{"id":"implicit.stat_7","text":"#% increased Rarity of Items found"}]},

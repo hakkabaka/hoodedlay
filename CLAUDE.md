@@ -38,6 +38,7 @@ A companion app and in-game overlay for Path of Exile 2, written in Rust with eg
 ## Price check (`src/item.rs`, `src/trade/`, `src/price_check.rs`)
 
 - Pipeline: item text (clipboard via `arboard`, or pasted) → `item::parse` → `trade::query::Search` (editable filters) → trade search → fetch the first 10 listings.
+- Market search for rares and magic items: an exact copy is rarely listed, so the default search is the base type, plus pseudo totals (`trade::pseudo`: elemental and chaos resistance, life, non-local ES and movement speed, summed over every mod) as required filters. The other explicit mods go into a `count` group (`Mode::Similar`), and a listing needs half of them (`similar_min`). Mods a searched total covers are unticked. Fractured mods stay required. Uniques keep the exact search by name. It's still one search per action: never retry with looser filters automatically.
 - Uses the PoE 2 trade site backend `https://www.pathofexile.com/api/trade2/...` (realm `poe2`). It needs no login, but it isn't GGG's documented API.
 - **Rate limits are strict**: search allows 5 per 10 s, 15 per 60 s and 30 per 5 min; going over locks the IP out for up to 30 min. Every request goes through `trade::limiter`, which learns the rules from the `X-Rate-Limit-Ip` and `-State` headers. Never add automatic or background searches: one user action means at most one search plus one fetch.
 - Trade data (`/data/leagues|stats|items|static`) is cached for 24 h in the OS cache dir (`<cache>/hoodedlay/trade/`).

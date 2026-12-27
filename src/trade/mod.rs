@@ -6,6 +6,7 @@
 
 pub mod data;
 mod limiter;
+mod pseudo;
 pub mod query;
 
 use std::sync::Mutex;
@@ -248,7 +249,8 @@ mod live_tests {
     use crate::trade::data::TradeData;
     use crate::trade::query::{DEFAULT_TOLERANCE, Search};
 
-    /// Hits the real trade site: 4 data downloads, 1 search, 1 fetch.
+    /// Hits the real trade site: 4 data downloads, 1 search (with a pseudo
+/// total and a count group), 1 fetch.
     /// Run by hand: `cargo test live -- --ignored --nocapture`.
     #[test]
     #[ignore]
@@ -277,15 +279,13 @@ mod live_tests {
         }
         assert!(a.unmatched.is_empty(), "armour unmatched: {:?}", a.unmatched);
 
-        let mut search = Search::from_item(&item, &data, DEFAULT_TOLERANCE);
-        for f in &search.stats {
-            println!("{:?} {} -> {} min={:?} max={:?}", f.kind, f.text, f.stat_id, f.min, f.max);
+        let search = Search::from_item(&item, &data, DEFAULT_TOLERANCE);
+        for f in search.totals.iter().chain(&search.stats) {
+            println!("{:?} {:?} {} -> {} min={:?} max={:?} on={}", f.kind, f.mode, f.text, f.stat_id, f.min, f.max, f.enabled);
         }
         assert_eq!(search.stats.len(), 4, "unmatched: {:?}", search.unmatched);
-        // Keep the search broad enough to return something.
-        for f in search.stats.iter_mut().skip(1) {
-            f.enabled = false;
-        }
+        // The default market search: totals plus most of the other mods.
+        assert!(search.totals.iter().any(|t| t.stat_id == "pseudo.pseudo_total_elemental_resistance" && t.enabled));
         let league = data.default_league().unwrap().to_owned();
         let found = client.search(&league, &search.to_json("any")).unwrap();
         println!("league {league}: {} results, query {}", found.total, found.id);

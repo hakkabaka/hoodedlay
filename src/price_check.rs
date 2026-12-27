@@ -12,7 +12,7 @@ use eframe::egui;
 use crate::item::{self, Item};
 use crate::repaint::Repaints;
 use crate::trade::data::TradeData;
-use crate::trade::query::{DEFAULT_TOLERANCE, Search};
+use crate::trade::query::{DEFAULT_TOLERANCE, Mode, Search};
 use crate::trade::{Listing, TradeClient, TradeError};
 
 type Shared<T> = Arc<Mutex<Option<T>>>;
@@ -594,6 +594,19 @@ impl PriceCheck {
             }
         });
 
+        if !search.totals.is_empty() {
+            ui.label("Totals")
+                .on_hover_text("Summed over all the item's mods, like the trade site's pseudo stats. Items with different mods but the same totals match.");
+            egui::Grid::new("total_filters").striped(true).show(ui, |ui| {
+                for f in &mut search.totals {
+                    changed |= ui.checkbox(&mut f.enabled, &f.text).changed();
+                    changed |= bound(ui, "min", &mut f.min);
+                    changed |= bound(ui, "max", &mut f.max);
+                    ui.end_row();
+                }
+            });
+            ui.label("Mods");
+        }
         egui::Grid::new("stat_filters").striped(true).show(ui, |ui| {
             for f in &mut search.stats {
                 let label = if f.kind.label().is_empty() {
@@ -604,9 +617,25 @@ impl PriceCheck {
                 changed |= ui.checkbox(&mut f.enabled, label).changed();
                 changed |= bound(ui, "min", &mut f.min);
                 changed |= bound(ui, "max", &mut f.max);
+                let similar = f.mode == Mode::Similar;
+                let mode = ui
+                    .add_enabled(f.enabled, egui::Button::new(if similar { "similar" } else { "required" }).small())
+                    .on_hover_text("Required: every listing has this mod. Similar: listings need only some of the similar mods.");
+                if mode.clicked() {
+                    f.mode = if similar { Mode::Required } else { Mode::Similar };
+                    changed = true;
+                }
                 ui.end_row();
             }
         });
+        let similar = search.stats.iter().filter(|f| f.enabled && f.mode == Mode::Similar).count() as u32;
+        if similar > 0 {
+            ui.horizontal(|ui| {
+                ui.label("Match at least");
+                changed |= ui.add(egui::DragValue::new(&mut search.similar_min).range(1..=similar)).changed();
+                ui.label(format!("of the {similar} similar mods"));
+            });
+        }
         if changed {
             self.repaint.notify();
             self.results = None;
