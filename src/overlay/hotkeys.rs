@@ -8,9 +8,9 @@
 //! X11 sends the keyboard to us, so the Ctrl+C it sends wouldn't reach the
 //! game.
 
-use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 
-use global_hotkey::hotkey::HotKey;
+use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,28 +43,28 @@ pub struct Hotkeys {
     /// Must stay on the thread that made it: on Windows it owns a hidden
     /// window on the UI thread's message loop.
     manager: GlobalHotKeyManager,
-    rx: Receiver<(u32, HotKeyState)>,
+    events: Events,
     /// What was asked for, to re-register only on change.
     wanted: [String; 4],
-    bound: Vec<(HotKey, Action)>,
     errors: Vec<(Action, String)>,
 }
 
 impl Hotkeys {
-    /// `wake` is called on every press and release, from the hotkey thread.
+    /// Only wake the viewport for the edge that fires an action.
     pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Result<Self, String> {
         let manager =
             GlobalHotKeyManager::new().map_err(|e| format!("global hotkeys unavailable: {e}"))?;
-        let (tx, rx) = mpsc::channel();
+        let events = Events::default();
+        let queue = events.clone();
         GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
-            let _ = tx.send((e.id(), e.state()));
-            wake();
+            if queue.push(e.id(), e.state()) {
+                wake();
+            }
         }));
         Ok(Self {
             manager,
-            rx,
+            events,
             wanted: Default::default(),
-            bound: Vec::new(),
             errors: Vec::new(),
         })
     }
@@ -75,9 +75,13 @@ impl Hotkeys {
             return;
         }
         self.wanted = keys.map(str::to_owned);
-        for (hk, _) in self.bound.drain(..) {
+        // Native registration may call back into the event handler.
+        // Never hold the queue lock across platform calls.
+        let old = std::mem::take(&mut *self.events.0.lock().unwrap());
+        for (hk, _) in old.bound {
             let _ = self.manager.unregister(hk);
         }
+        let mut bound: Vec<(HotKey, Action)> = Vec::new();
         self.errors.clear();
         for (action, key) in Action::ALL.into_iter().zip(keys) {
             let hk = match parse(key) {
@@ -88,7 +92,7 @@ impl Hotkeys {
                     continue;
                 }
             };
-            if let Some((_, other)) = self.bound.iter().find(|(b, _)| *b == hk) {
+            if let Some((_, other)) = bound.iter().find(|(b, _)| *b == hk) {
                 self.errors.push((
                     action,
                     format!("already used for {}", other.label().to_lowercase()),
@@ -96,27 +100,19 @@ impl Hotkeys {
                 continue;
             }
             match self.manager.register(hk) {
-                Ok(()) => self.bound.push((hk, action)),
+                Ok(()) => bound.push((hk, action)),
                 Err(e) => self
                     .errors
                     .push((action, format!("couldn't register {key}: {e}"))),
             }
         }
+        self.events.0.lock().unwrap().bound = bound;
     }
 
-    /// Actions since the last call: price check on release, the rest on press.
-    pub fn poll(&self) -> Vec<Action> {
-        self.rx
-            .try_iter()
-            .filter_map(|(id, state)| {
-                let action = self.bound.iter().find(|(hk, _)| hk.id() == id)?.1;
-                let fires_on = match action {
-                    Action::PriceCheck => HotKeyState::Released,
-                    _ => HotKeyState::Pressed,
-                };
-                (state == fires_on).then_some(action)
-            })
-            .collect()
+    /// Share only the event queue and current bindings with the viewport.
+    /// The native manager must remain on the main event loop.
+    pub fn events(&self) -> Events {
+        self.events.clone()
     }
 
     pub fn error(&self, action: Action) -> Option<&str> {
@@ -127,10 +123,42 @@ impl Hotkeys {
     }
 }
 
+#[derive(Clone, Default)]
+pub struct Events(Arc<Mutex<Queue>>);
+
+#[derive(Default)]
+struct Queue {
+    bound: Vec<(HotKey, Action)>,
+    pending: Vec<Action>,
+}
+
+impl Events {
+    fn push(&self, id: u32, state: HotKeyState) -> bool {
+        let mut queue = self.0.lock().unwrap();
+        let Some(&(_, action)) = queue.bound.iter().find(|(hk, _)| hk.id() == id) else {
+            return false;
+        };
+        let fires_on = match action {
+            Action::PriceCheck => HotKeyState::Released,
+            _ => HotKeyState::Pressed,
+        };
+        if state != fires_on {
+            return false;
+        }
+        queue.pending.push(action);
+        true
+    }
+
+    pub fn poll(&self) -> Vec<Action> {
+        std::mem::take(&mut self.0.lock().unwrap().pending)
+    }
+}
+
 impl Drop for Hotkeys {
     fn drop(&mut self) {
-        for (hk, _) in &self.bound {
-            let _ = self.manager.unregister(*hk);
+        let old = std::mem::take(&mut *self.events.0.lock().unwrap());
+        for (hk, _) in old.bound {
+            let _ = self.manager.unregister(hk);
         }
     }
 }
@@ -143,6 +171,11 @@ pub fn parse(key: &str) -> Result<Option<HotKey>, String> {
         return Ok(None);
     }
     let hk: HotKey = key.parse().map_err(|e| format!("{e}"))?;
+    // A global grab would swallow normal copies and intercept our own
+    // price-check keystroke, potentially triggering another action.
+    if hk.key == Code::KeyC && hk.mods == Modifiers::CONTROL {
+        return Err("Ctrl+C is reserved for copying items. Choose another shortcut.".into());
+    }
     if hk.mods.is_empty() && !is_function_key(&hk) {
         return Err(
             "add Ctrl, Alt or Shift, or use an F key: a bare key would stop working in game".into(),
@@ -160,6 +193,29 @@ fn is_function_key(hk: &HotKey) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn viewport_consumes_each_action_once() {
+        let focus = parse("Ctrl+Shift+E").unwrap().unwrap();
+        let price = parse("Ctrl+D").unwrap().unwrap();
+        let events = Events::default();
+        events.0.lock().unwrap().bound =
+            vec![(focus, Action::FocusMode), (price, Action::PriceCheck)];
+        assert!(events.push(focus.id(), HotKeyState::Pressed));
+        assert!(!events.push(focus.id(), HotKeyState::Released));
+        assert!(!events.push(price.id(), HotKeyState::Pressed));
+        assert!(events.push(price.id(), HotKeyState::Released));
+        assert_eq!(events.poll(), [Action::FocusMode, Action::PriceCheck]);
+        assert!(events.poll().is_empty());
+    }
+
+    #[test]
+    fn copy_shortcut_is_reserved_for_the_game() {
+        for key in ["Ctrl+C", "control+c", "CTRL+KeyC"] {
+            assert!(parse(key).unwrap_err().contains("reserved"));
+        }
+        assert!(parse("Ctrl+Shift+C").unwrap().is_some());
+    }
 
     #[test]
     fn parses_hotkeys() {

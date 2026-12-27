@@ -1,11 +1,16 @@
 //! Price check panel: item text in (clipboard or paste), trade listings out.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+mod recent;
+mod summary;
+
+use std::collections::VecDeque;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 
 use eframe::egui;
 
 use crate::item::{self, Item};
+use crate::repaint::Repaints;
 use crate::trade::data::TradeData;
 use crate::trade::query::{DEFAULT_TOLERANCE, Search};
 use crate::trade::{Listing, TradeClient};
@@ -20,11 +25,70 @@ const STATUS_OPTIONS: &[(&str, &str)] = &[
     ("any", "Any"),
 ];
 
+#[derive(Clone)]
 struct Results {
+    checked: u64,
+    samples: Vec<summary::Sample>,
     league: String,
     search_id: String,
     total: u64,
     listings: Vec<Listing>,
+}
+
+impl Results {
+    fn summary_ui(&self, ui: &mut egui::Ui, data: &TradeData) {
+        let age = crate::auth::now_unix().saturating_sub(self.checked);
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs(60 - age % 60));
+        let count = self.listings.len();
+        let noun = if count == 1 { "listing" } else { "listings" };
+        ui.weak(format!("Checked {} · {count} {noun} sampled", ago(age)));
+        if self.samples.is_empty() { return; }
+        egui::Frame::group(ui.style()).inner_margin(10).show(ui, |ui| {
+            for sample in &self.samples {
+                let mut label = data.currency_name(&sample.currency).to_string();
+                if sample.stack > 1 {
+                    label.push_str(&format!(" ×{}", sample.stack));
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(label);
+                    if sample.count == 1 {
+                        ui.label(format!("{} · single listing", fmt_amount(sample.low)));
+                    } else {
+                        ui.label(format!("Low {}", fmt_amount(sample.low)));
+                        ui.strong(format!("Median {}", fmt_amount(sample.median)));
+                        ui.weak(format!("({})", sample.count));
+                    }
+                });
+            }
+        }).response.on_hover_text("Asking prices from the fetched listings only, grouped by currency and stack size.");
+    }
+}
+
+enum Completion {
+    Copied(Result<String, String>, bool),
+    Searched(Result<Results, String>),
+}
+
+/// Keep the form busy until the UI consumes the reply, including the gap
+/// between a worker finishing and the following repaint.
+struct Pending {
+    label: &'static str,
+    reply: Receiver<Completion>,
+}
+
+impl Pending {
+    fn start(
+        repaint: Repaints,
+        label: &'static str,
+        work: impl FnOnce() -> Completion + Send + 'static,
+    ) -> Self {
+        let (tx, reply) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(work());
+            repaint.completion();
+        });
+        Self { label, reply }
+    }
 }
 
 pub struct PriceCheck {
@@ -36,25 +100,21 @@ pub struct PriceCheck {
     item: Option<Item>,
     search: Option<Search>,
     message: Option<String>,
-    results: Shared<Result<Results, String>>,
-    busy: Arc<AtomicBool>,
-    /// The hotkey's copy in flight: set until its result is taken.
-    copying: Arc<AtomicBool>,
-    copied: Shared<Result<String, String>>,
-    /// The copy in flight was made with the overlay panel open: the same
-    /// item again closes the panel instead of searching.
-    close_if_same: bool,
+    results: Option<Result<Results, String>>,
+    recent: VecDeque<recent::Check>,
+    pending: Option<Pending>,
     /// Set when the panel should close; taken by `take_close`.
     close: bool,
-    ctx: egui::Context,
+    pub(crate) repaint: Repaints,
 }
 
 impl PriceCheck {
     pub fn new(ctx: egui::Context, contact: Option<&str>) -> Result<Self, String> {
+        let repaint = Repaints::new(ctx);
         let client = Arc::new(TradeClient::new(contact).map_err(|e| e.to_string())?);
         let data: Shared<Result<Arc<TradeData>, String>> = Arc::new(Mutex::new(None));
         {
-            let (client, data, ctx) = (client.clone(), data.clone(), ctx.clone());
+            let (client, data, repaint) = (client.clone(), data.clone(), repaint.clone());
             std::thread::spawn(move || {
                 let cache = directories::ProjectDirs::from("", "", "hoodedlay")
                     .map(|d| d.cache_dir().join("trade"));
@@ -62,10 +122,18 @@ impl PriceCheck {
                     .map(Arc::new)
                     .map_err(|e| format!("couldn't load trade data: {e}"));
                 *data.lock().unwrap() = Some(loaded);
-                ctx.request_repaint();
+                repaint.notify();
             });
         }
-        Ok(Self {
+        Ok(Self::with_data(repaint, client, data))
+    }
+
+    fn with_data(
+        repaint: Repaints,
+        client: Arc<TradeClient>,
+        data: Shared<Result<Arc<TradeData>, String>>,
+    ) -> Self {
+        Self {
             client,
             data,
             league: String::new(),
@@ -74,18 +142,15 @@ impl PriceCheck {
             item: None,
             search: None,
             message: None,
-            results: Arc::new(Mutex::new(None)),
-            busy: Arc::new(AtomicBool::new(false)),
-            copying: Arc::new(AtomicBool::new(false)),
-            copied: Arc::new(Mutex::new(None)),
-            close_if_same: false,
+            results: None,
+            recent: VecDeque::new(),
+            pending: None,
             close: false,
-            ctx,
-        })
+            repaint,
+        }
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui) {
-        self.update();
         let data = match &*self.data.lock().unwrap() {
             None => {
                 ui.horizontal(|ui| {
@@ -102,27 +167,41 @@ impl PriceCheck {
         };
         self.ensure_league(&data);
 
-        self.toolbar(ui, &data);
+        ui.add_enabled_ui(self.pending.is_none(), |ui| self.toolbar(ui, &data));
+        if let Some(job) = &self.pending {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(job.label);
+            });
+        }
         if let Some(msg) = &self.message {
             ui.colored_label(ui.visuals().warn_fg_color, msg);
         }
         egui::CollapsingHeader::new("Item text")
             .default_open(self.item.is_none())
             .show(ui, |ui| {
-                ui.add(
-                    egui::TextEdit::multiline(&mut self.input)
-                        .hint_text("Copy an item in game with Ctrl+C, or paste its text here")
-                        .desired_rows(6)
-                        .desired_width(f32::INFINITY)
-                        .font(egui::TextStyle::Monospace),
-                );
+                if self.pending.is_some() {
+                    ui.disable();
+                }
+                if ui
+                    .add(
+                        egui::TextEdit::multiline(&mut self.input)
+                            .hint_text("Copy an item in game with Ctrl+C, or paste its text here")
+                            .desired_rows(6)
+                            .desired_width(f32::INFINITY)
+                            .font(egui::TextStyle::Monospace),
+                    )
+                    .changed()
+                {
+                    self.reset_parsed();
+                }
                 if ui.button("Parse").clicked() {
                     self.parse_input(&data, false);
                 }
             });
         ui.separator();
         egui::ScrollArea::vertical().show(ui, |ui| {
-            self.filters_ui(ui);
+            self.filters_ui(ui, &data);
             self.results_ui(ui, &data);
         });
     }
@@ -152,38 +231,62 @@ impl PriceCheck {
     /// `close_if_same`: the overlay panel is open. If the copied item is the
     /// one already shown, nothing is searched and `take_close` returns true.
     pub fn hotkey_check(&mut self, send_copy: fn() -> Result<(), String>, close_if_same: bool) {
-        if self.busy.load(Ordering::SeqCst) || self.copying.swap(true, Ordering::SeqCst) {
+        if self.pending.is_some() {
             return;
         }
         if self.loaded_data().is_none() {
-            self.copying.store(false, Ordering::SeqCst);
+            self.repaint.notify();
             self.message = Some("Trade data is still loading. Try again in a moment.".into());
             return;
         }
-        self.close_if_same = close_if_same;
-        let (slot, ctx) = (self.copied.clone(), self.ctx.clone());
-        std::thread::spawn(move || {
-            *slot.lock().unwrap() = Some(copy_item(send_copy));
-            ctx.request_repaint();
-        });
+        self.start_copy(close_if_same, move || copy_item(send_copy));
     }
 
-    /// Call every frame: picks up the hotkey's copied item and searches it.
+    fn start_copy(
+        &mut self,
+        close_if_same: bool,
+        read: impl FnOnce() -> Result<String, String> + Send + 'static,
+    ) {
+        if self.pending.is_some() {
+            return;
+        }
+        self.message = None;
+        self.repaint.notify();
+        self.pending = Some(Pending::start(
+            self.repaint.clone(),
+            "Reading clipboard…",
+            move || Completion::Copied(read(), close_if_same),
+        ));
+    }
+
+    /// The companion and overlay may both poll during a frame. Each reply
+    /// is consumed once and only a successful copy can launch a search.
     pub fn update(&mut self) {
-        let Some(result) = self.copied.lock().unwrap().take() else { return };
-        self.copying.store(false, Ordering::SeqCst);
-        let close_if_same = std::mem::take(&mut self.close_if_same);
-        match (result, self.loaded_data()) {
-            (Ok(text), _) if close_if_same && text == self.input => self.close = true,
-            (Ok(text), Some(data)) => {
-                self.message = None;
+        let Some(job) = &self.pending else { return };
+        let reply = job.reply.try_recv();
+        if matches!(reply, Err(TryRecvError::Empty)) {
+            return;
+        }
+        self.pending = None;
+        match reply {
+            Ok(Completion::Searched(result)) => {
+                if let Ok(r) = &result {
+                    self.remember(r);
+                }
+                self.results = Some(result);
+            }
+            Ok(Completion::Copied(Ok(text), true)) if self.item.is_some() && text == self.input => {
+                self.close = true;
+            }
+            Ok(Completion::Copied(Ok(text), _)) => {
+                let Some(data) = self.loaded_data() else { return };
                 self.ensure_league(&data);
                 self.input = text;
                 self.parse_input(&data, true);
                 self.explain_non_item();
             }
-            (Ok(_), None) => {}
-            (Err(e), _) => self.message = Some(e),
+            Ok(Completion::Copied(Err(e), _)) => self.message = Some(e),
+            Err(_) => self.message = Some("Price check stopped unexpectedly. Try again.".into()),
         }
     }
 
@@ -197,7 +300,7 @@ impl PriceCheck {
     fn explain_non_item(&mut self) {
         if self.item.is_none() && !self.input.contains("Rarity:") {
             self.message =
-                Some("That isn't item text. Hover an item in game, then press the hotkey.".into());
+                Some("That isn't item text. Copy an item in game with Ctrl+C and try again.".into());
         }
     }
 
@@ -218,16 +321,11 @@ impl PriceCheck {
             }
             Some(Ok(d)) => d.clone(),
         };
-        let busy = self.busy.load(Ordering::Relaxed);
-        if self.copying.load(Ordering::Relaxed) {
+        let busy = self.pending.is_some();
+        if let Some(job) = &self.pending {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("Copying the item…");
-            });
-        } else if busy {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label("Searching…");
+                ui.label(job.label);
             });
         }
         if let Some(msg) = &self.message {
@@ -238,11 +336,9 @@ impl PriceCheck {
             egui::CollapsingHeader::new("Filters")
                 .id_salt("overlay-filters")
                 .show(ui, |ui| {
-                    egui::ScrollArea::vertical()
-                        .max_height(260.0)
-                        .show(ui, |ui| {
-                            self.filter_controls(ui);
-                        });
+                    egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                        self.filter_controls(ui);
+                    });
                     if ui
                         .add_enabled(!busy, egui::Button::new("Search again"))
                         .on_hover_text("One search with these filters")
@@ -257,16 +353,13 @@ impl PriceCheck {
             } else {
                 hotkey
             };
-            ui.weak(format!(
-                "In game, hover an item and press Ctrl+C, then {key}."
-            ));
+            ui.weak(format!("In game, hover an item and press {key}."));
         }
         self.results_compact(ui, &data);
     }
 
     fn results_compact(&self, ui: &mut egui::Ui, data: &TradeData) {
-        let guard = self.results.lock().unwrap();
-        let Some(results) = &*guard else { return };
+        let Some(results) = &self.results else { return };
         let r = match results {
             Ok(r) => r,
             Err(e) => {
@@ -283,6 +376,7 @@ impl PriceCheck {
                 }
             });
         });
+        r.summary_ui(ui, data);
         if r.listings.is_empty() {
             ui.weak("No listings match. Untick some filters and search again.");
             return;
@@ -294,11 +388,7 @@ impl PriceCheck {
             .show(ui, |ui| {
                 for l in &r.listings {
                     let mut price = match &l.listing.price {
-                        Some(p) => format!(
-                            "{} {}",
-                            fmt_amount(p.amount),
-                            data.currency_name(&p.currency)
-                        ),
+                        Some(p) => format!("{} {}", fmt_amount(p.amount), data.currency_name(&p.currency)),
                         None => "no price".to_owned(),
                     };
                     if let Some(s) = l.item.stack_size.filter(|&s| s > 1) {
@@ -325,13 +415,15 @@ impl PriceCheck {
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui, data: &TradeData) {
-        let busy = self.busy.load(Ordering::Relaxed);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             egui::ComboBox::from_id_salt("league")
                 .selected_text(&self.league)
                 .show_ui(ui, |ui| {
                     for l in &data.leagues {
-                        ui.selectable_value(&mut self.league, l.clone(), l);
+                        if ui.selectable_value(&mut self.league, l.clone(), l).changed() {
+                            self.repaint.notify();
+                            self.results = None;
+                        }
                     }
                 });
             let status_label = STATUS_OPTIONS
@@ -342,35 +434,40 @@ impl PriceCheck {
                 .selected_text(status_label)
                 .show_ui(ui, |ui| {
                     for (id, label) in STATUS_OPTIONS {
-                        ui.selectable_value(&mut self.status, *id, *label);
+                        if ui.selectable_value(&mut self.status, *id, *label).changed() {
+                            self.repaint.notify();
+                            self.results = None;
+                        }
                     }
                 });
             if ui
-                .add_enabled(!busy, egui::Button::new("Check clipboard"))
+                .button("Check clipboard")
                 .on_hover_text("Reads the item you copied in game with Ctrl+C and searches")
                 .clicked()
             {
-                self.check_clipboard(data);
+                self.start_copy(false, || {
+                    arboard::Clipboard::new()
+                        .and_then(|mut c| c.get_text())
+                        .map_err(|e| format!("couldn't read the clipboard: {e}"))
+                });
             }
             if ui
-                .add_enabled(!busy && self.search.is_some(), egui::Button::new("Search"))
+                .add_enabled(self.search.is_some(), egui::Button::new("Search"))
                 .clicked()
             {
                 self.run_search();
             }
+            self.recent_ui(ui);
             let has_anything = !self.input.is_empty()
                 || self.item.is_some()
                 || self.message.is_some()
-                || self.results.lock().unwrap().is_some();
+                || self.results.is_some();
             if ui
-                .add_enabled(!busy && has_anything, egui::Button::new("Clear"))
+                .add_enabled(has_anything, egui::Button::new("Clear"))
                 .on_hover_text("Clears the item text, filters and results")
                 .clicked()
             {
                 self.clear();
-            }
-            if busy {
-                ui.spinner();
             }
         });
     }
@@ -379,27 +476,20 @@ impl PriceCheck {
     /// result can't land on the cleared form.
     fn clear(&mut self) {
         self.input.clear();
+        self.reset_parsed();
+    }
+
+    fn reset_parsed(&mut self) {
         self.item = None;
         self.search = None;
         self.message = None;
-        *self.results.lock().unwrap() = None;
-    }
-
-    /// One clipboard read and at most one search per click (GGG's rule:
-    /// one action per user input).
-    fn check_clipboard(&mut self, data: &TradeData) {
-        match arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
-            Ok(text) => {
-                self.input = text;
-                self.parse_input(data, true);
-                self.explain_non_item();
-            }
-            Err(e) => self.message = Some(format!("couldn't read the clipboard: {e}")),
-        }
+        self.repaint.notify();
+        self.results = None;
     }
 
     fn parse_input(&mut self, data: &TradeData, then_search: bool) {
-        *self.results.lock().unwrap() = None;
+        self.repaint.notify();
+        self.results = None;
         match item::parse(&self.input) {
             Ok(item) => {
                 let search = Search::from_item(&item, data, DEFAULT_TOLERANCE);
@@ -423,23 +513,22 @@ impl PriceCheck {
 
     fn run_search(&mut self) {
         let Some(search) = &self.search else { return };
-        if self.busy.swap(true, Ordering::SeqCst) {
+        if self.pending.is_some() {
             return;
         }
         let query = search.to_json(self.status);
         let league = self.league.clone();
-        let (client, slot, busy, ctx) = (
-            self.client.clone(),
-            self.results.clone(),
-            self.busy.clone(),
-            self.ctx.clone(),
-        );
-        std::thread::spawn(move || {
+        self.repaint.notify();
+        self.results = None;
+        let client = self.client.clone();
+        self.pending = Some(Pending::start(self.repaint.clone(), "Searching…", move || {
             let result = client
                 .search(&league, &query)
                 .and_then(|found| {
                     let listings = client.fetch(&found)?;
                     Ok(Results {
+                        checked: crate::auth::now_unix(),
+                        samples: summary::summarize(&listings),
                         league,
                         search_id: found.id,
                         total: found.total,
@@ -447,10 +536,8 @@ impl PriceCheck {
                     })
                 })
                 .map_err(|e| e.to_string());
-            *slot.lock().unwrap() = Some(result);
-            busy.store(false, Ordering::SeqCst);
-            ctx.request_repaint();
-        });
+            Completion::Searched(result)
+        }));
     }
 
     /// The item's name and base, once one is parsed.
@@ -464,54 +551,65 @@ impl PriceCheck {
         })
     }
 
-    fn filters_ui(&mut self, ui: &mut egui::Ui) {
+    fn filters_ui(&mut self, ui: &mut egui::Ui, data: &TradeData) {
         let Some(title) = self.title() else { return };
         ui.heading(title);
+        if let Some(Ok(r)) = &self.results {
+            r.summary_ui(ui, data);
+        }
         self.filter_controls(ui);
         ui.separator();
     }
 
     fn filter_controls(&mut self, ui: &mut egui::Ui) {
+        ui.add_enabled_ui(self.pending.is_none(), |ui| self.edit_filters(ui));
+    }
+
+    fn edit_filters(&mut self, ui: &mut egui::Ui) {
+        let mut changed = false;
         let Some(search) = &mut self.search else {
             return;
         };
         ui.horizontal(|ui| {
             if let Some(t) = &mut search.item_level {
-                ui.checkbox(&mut t.enabled, "Item level ≥");
-                ui.add(egui::DragValue::new(&mut t.value).range(1..=100));
+                changed |= ui.checkbox(&mut t.enabled, "Item level ≥").changed();
+                changed |= ui
+                    .add(egui::DragValue::new(&mut t.value).range(1..=100))
+                    .changed();
             }
             if let Some(t) = &mut search.gem_level {
-                ui.checkbox(&mut t.enabled, "Gem level ≥");
-                ui.add(egui::DragValue::new(&mut t.value).range(1..=40));
+                changed |= ui.checkbox(&mut t.enabled, "Gem level ≥").changed();
+                changed |= ui.add(egui::DragValue::new(&mut t.value).range(1..=40)).changed();
             }
             if let Some(c) = &mut search.corrupted {
-                ui.checkbox(c, "Corrupted");
+                changed |= ui.checkbox(c, "Corrupted").changed();
             }
         });
 
-        egui::Grid::new("stat_filters")
-            .striped(true)
-            .show(ui, |ui| {
-                for f in &mut search.stats {
-                    let label = if f.kind.label().is_empty() {
-                        f.text.clone()
-                    } else {
-                        format!("{} ({})", f.text, f.kind.label())
-                    };
-                    ui.checkbox(&mut f.enabled, label);
-                    bound(ui, "min", &mut f.min);
-                    bound(ui, "max", &mut f.max);
-                    ui.end_row();
-                }
-            });
+        egui::Grid::new("stat_filters").striped(true).show(ui, |ui| {
+            for f in &mut search.stats {
+                let label = if f.kind.label().is_empty() {
+                    f.text.clone()
+                } else {
+                    format!("{} ({})", f.text, f.kind.label())
+                };
+                changed |= ui.checkbox(&mut f.enabled, label).changed();
+                changed |= bound(ui, "min", &mut f.min);
+                changed |= bound(ui, "max", &mut f.max);
+                ui.end_row();
+            }
+        });
+        if changed {
+            self.repaint.notify();
+            self.results = None;
+        }
         for line in &search.unmatched {
             ui.weak(format!("not searchable: {line}"));
         }
     }
 
     fn results_ui(&self, ui: &mut egui::Ui, data: &TradeData) {
-        let guard = self.results.lock().unwrap();
-        let Some(results) = &*guard else { return };
+        let Some(results) = &self.results else { return };
         let r = match results {
             Ok(r) => r,
             Err(e) => {
@@ -538,7 +636,11 @@ impl PriceCheck {
             ui.end_row();
             for l in &r.listings {
                 match &l.listing.price {
-                    Some(p) => ui.label(format!("{} {}", fmt_amount(p.amount), data.currency_name(&p.currency))),
+                    Some(p) => ui.label(format!(
+                        "{} {}",
+                        fmt_amount(p.amount),
+                        data.currency_name(&p.currency)
+                    )),
                     None => ui.weak("no price"),
                 };
                 let mut item = if l.item.name.is_empty() {
@@ -601,22 +703,25 @@ fn copy_item(send_copy: fn() -> Result<(), String>) -> Result<String, String> {
     }
 }
 
-fn bound(ui: &mut egui::Ui, label: &str, v: &mut Option<f64>) {
+fn bound(ui: &mut egui::Ui, label: &str, v: &mut Option<f64>) -> bool {
     match v {
-        Some(x) => {
-            ui.add(egui::DragValue::new(x).prefix(format!("{label} ")).speed(0.5));
-        }
+        Some(x) => ui
+            .add(egui::DragValue::new(x).prefix(format!("{label} ")).speed(0.5))
+            .changed(),
         None => {
             ui.label("");
+            false
         }
     }
 }
 
 fn fmt_amount(a: f64) -> String {
-    if a.fract() == 0.0 {
+    if a > 0.0 && a < 0.01 {
+        "<0.01".into()
+    } else if a.fract() == 0.0 {
         format!("{a:.0}")
     } else {
-        format!("{a:.2}").trim_end_matches('0').to_owned()
+        format!("{a:.2}").trim_end_matches('0').trim_end_matches('.').to_owned()
     }
 }
 
@@ -652,6 +757,92 @@ fn parse_iso_utc(s: &str) -> Option<u64> {
 mod tests {
     use super::*;
 
+    fn panel() -> PriceCheck {
+        PriceCheck::with_data(
+            Repaints::new(egui::Context::default()),
+            Arc::new(TradeClient::new(None).unwrap()),
+            Arc::new(Mutex::new(Some(Ok(Arc::new(TradeData::default()))))),
+        )
+    }
+
+    #[test]
+    fn clipboard_job_runs_off_thread_and_blocks_overlapping_actions() {
+        let mut panel = panel();
+        let caller = std::thread::current().id();
+        let (tx, rx) = mpsc::channel();
+        panel.start_copy(false, move || {
+            tx.send(std::thread::current().id()).unwrap();
+            Err("clipboard unavailable".into())
+        });
+        assert_ne!(
+            caller,
+            rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap()
+        );
+        panel.start_copy(false, || Err("unexpected second copy".into()));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while panel.pending.is_some() {
+            panel.update();
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert_eq!(panel.message.as_deref(), Some("clipboard unavailable"));
+    }
+
+    #[test]
+    fn same_item_closes_once_and_editing_invalidates_listings() {
+        let mut panel = panel();
+        panel.input = "Item Class: Currency\nRarity: Currency\nExalted Orb\n--------".into();
+        panel.parse_input(&TradeData::default(), false);
+        assert!(panel.item.is_some());
+        let (tx, reply) = mpsc::channel();
+        panel.pending = Some(Pending { label: "Copy", reply });
+        tx.send(Completion::Copied(Ok(panel.input.clone()), true))
+            .unwrap();
+        panel.update();
+        assert!(panel.take_close());
+        panel.update();
+        assert!(!panel.take_close());
+        assert!(panel.pending.is_none());
+        panel.results = Some(Err("previous result".into()));
+        panel.input.push('!');
+        panel.reset_parsed();
+        assert!(panel.input.ends_with('!'));
+        assert!(panel.search.is_none() && panel.item.is_none() && panel.results.is_none());
+    }
+
+    #[test]
+    fn recent_checks_restore_exact_filters_without_a_request() {
+        let mut panel = panel();
+        panel.input = "Item Class: Currency\nRarity: Currency\nExalted Orb\n--------".into();
+        panel.parse_input(&TradeData::default(), false);
+        panel.status = "online";
+        let filters = panel.search.clone().unwrap();
+        for n in 0..15 {
+            let r = Results { checked: n, league: format!("League {n}"), total: n,
+                search_id: n.to_string(), listings: vec![], samples: vec![] };
+            panel.remember(&r);
+            panel.remember(&r);
+        }
+        assert_eq!(panel.recent.len(), 12);
+        panel.clear();
+        panel.status = "any";
+        use egui_kittest::kittest::Queryable;
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size([420.0, 480.0])
+            .build_ui(|ui| panel.recent_ui(ui));
+        harness.run();
+        harness.get_by_label("Recent (12)").click();
+        harness.run();
+        harness.get_by_label_contains("League 13").click();
+        harness.run();
+        drop(harness);
+        assert_eq!(panel.search, Some(filters));
+        assert_eq!(panel.league, "League 13");
+        assert_eq!(panel.status, "online");
+        assert_eq!(panel.results.as_ref().unwrap().as_ref().unwrap().checked, 13);
+        assert!(panel.pending.is_none());
+    }
+
     #[test]
     fn iso_dates() {
         assert_eq!(parse_iso_utc("1970-01-01T00:00:00Z"), Some(0));
@@ -663,5 +854,7 @@ mod tests {
     fn amounts() {
         assert_eq!(fmt_amount(3.0), "3");
         assert_eq!(fmt_amount(0.5), "0.5");
+        assert_eq!(fmt_amount(0.001), "<0.01");
+        assert_eq!(fmt_amount(2.999), "3");
     }
 }

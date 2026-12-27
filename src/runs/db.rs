@@ -72,6 +72,20 @@ impl Db {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
+        let conn = Connection::open(path)?;
+        // Append commits instead of creating and syncing a rollback journal
+        // every second. Keep FULL durability for user-entered loot and edits.
+        // A busy database can refuse the journal switch. Keep using its
+        // existing mode in that case instead of falling back to memory.
+        if let Err(e) = conn.pragma_update(None, "journal_mode", "WAL") {
+            eprintln!("hoodedlay: couldn't enable SQLite WAL: {e}");
+        }
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        Self::init(conn)
+    }
+
+    #[cfg(test)]
+    pub(super) fn open_rollback(path: &Path) -> rusqlite::Result<Self> {
         Self::init(Connection::open(path)?)
     }
 
@@ -93,6 +107,12 @@ impl Db {
             upsert_session(&tx, s)?;
         }
         tx.commit()
+    }
+
+    /// Ordinary log traffic only advances the live session's clock.
+    pub fn touch(&self, session: &Session) -> rusqlite::Result<bool> {
+        let mut stmt = self.conn.prepare_cached("UPDATE sessions SET last_seen = ?2 WHERE id = ?1")?;
+        Ok(stmt.execute(params![session.id(), session.last_seen])? == 1)
     }
 
     /// Every session and run not deleted, oldest first, with loot filled in.
@@ -303,6 +323,21 @@ mod tests {
             t.feed(LogLine { ts, event: e });
         }
         t
+    }
+
+    #[test]
+    fn reopens_existing_history_and_persists_heartbeat() {
+        let path = std::env::temp_dir().join(format!("hoodedlay-db-{}.sqlite", std::process::id()));
+        let mut t = tracker();
+        Db::open_rollback(&path).unwrap().upsert(&t.sessions).unwrap();
+        {
+            let db = Db::open(&path).unwrap();
+            assert_eq!(db.load().unwrap(), t.sessions);
+            t.sessions[0].last_seen += 5;
+            assert!(db.touch(&t.sessions[0]).unwrap());
+        }
+        assert_eq!(Db::open(&path).unwrap().load().unwrap(), t.sessions);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

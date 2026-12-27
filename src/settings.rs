@@ -84,9 +84,28 @@ impl AppSettings {
 }
 
 /// Writes the newest settings it's given, off the UI thread.
-pub fn spawn_saver(path: PathBuf) -> Sender<AppSettings> {
+pub struct Saver {
+    tx: Sender<AppSettings>,
+    worker: std::thread::JoinHandle<()>,
+}
+
+impl Saver {
+    pub fn queue(&self, settings: AppSettings) {
+        let _ = self.tx.send(settings);
+    }
+
+    /// Shutdown only. Drain pending writes before returning to the OS.
+    pub fn finish(self) {
+        drop(self.tx);
+        if self.worker.join().is_err() {
+            eprintln!("hoodedlay: settings saver stopped unexpectedly");
+        }
+    }
+}
+
+pub fn spawn_saver(path: PathBuf) -> Saver {
     let (tx, rx) = mpsc::channel::<AppSettings>();
-    std::thread::spawn(move || {
+    let worker = std::thread::spawn(move || {
         while let Ok(mut s) = rx.recv() {
             while let Ok(newer) = rx.try_recv() {
                 s = newer;
@@ -96,19 +115,18 @@ pub fn spawn_saver(path: PathBuf) -> Sender<AppSettings> {
             }
         }
     });
-    tx
+    Saver { tx, worker }
 }
 
-pub fn write_atomic(path: &Path, s: &AppSettings) -> std::io::Result<()> {
+fn write_atomic(path: &Path, s: &AppSettings) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let json = serde_json::to_vec_pretty(s).map_err(std::io::Error::other)?;
-    // Unique per write, so the shutdown save and the background saver
-    // can't clobber each other's temp file.
+    // Separate temporary files for concurrent app instances.
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_extension(format!("json.{n}.tmp"));
+    let tmp = path.with_extension(format!("json.{}.{n}.tmp", std::process::id()));
     std::fs::write(&tmp, json)?;
     std::fs::rename(&tmp, path)
 }
@@ -117,6 +135,26 @@ pub fn write_atomic(path: &Path, s: &AppSettings) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use crate::theme::BaseTheme;
+
+    #[test]
+    fn shutdown_preserves_unedited_invalid_file_and_flushes_latest_change() {
+        let dir = std::env::temp_dir().join(format!("hoodedlay-saver-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, "invalid").unwrap();
+        spawn_saver(path.clone()).finish();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "invalid");
+
+        let saver = spawn_saver(path.clone());
+        let mut settings = AppSettings::default();
+        for n in 0..100 {
+            settings.overlay.runs_pos = Some([n as f32, 10.0]);
+            saver.queue(settings.clone());
+        }
+        saver.finish();
+        assert_eq!(AppSettings::load(Some(&path)), (settings, None));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn round_trips_and_tolerates_missing_file() {

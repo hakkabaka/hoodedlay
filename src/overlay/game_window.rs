@@ -1,5 +1,5 @@
 //! Where the game's window is on screen, so the overlay can cover exactly
-//! that. It only reads the window's title and position, like a window
+//! that. It checks the window's identity, focus and position, like a window
 //! manager does: nothing is read from or sent to the game itself.
 
 /// `[x, y, w, h]` in physical screen pixels, the window's inside.
@@ -7,6 +7,7 @@ pub type Geometry = [i32; 4];
 
 pub const TITLE: &str = "Path of Exile 2";
 /// The game under Steam/Proton: `steam_app_<app id>`.
+#[cfg(target_os = "linux")]
 const STEAM_CLASS: &str = "steam_app_2694490";
 /// Smaller than this is a launcher or splash, not the game.
 const MIN_SIZE: i32 = 400;
@@ -40,6 +41,21 @@ mod imp {
             let net_wm_name = atom(b"_NET_WM_NAME")?;
             let utf8 = atom(b"UTF8_STRING")?;
             Some(Self { conn, root, net_wm_name, utf8, last: None })
+        }
+
+        pub fn display(&self) -> (&RustConnection, Window) {
+            (&self.conn, self.root)
+        }
+
+        /// The tracker may be a second out of date. Check focus on the
+        /// copy worker's connection and recheck after the property queries.
+        pub fn focused(&self) -> bool {
+            focused_game(
+                self.root,
+                || Some(self.conn.get_input_focus().ok()?.reply().ok()?.focus),
+                |w| self.geometry_if_game(w).is_some(),
+                |w| Some(self.conn.query_tree(w).ok()?.reply().ok()?.parent),
+            )
         }
 
         pub fn find(&mut self) -> Option<Geometry> {
@@ -93,13 +109,55 @@ mod imp {
             title.is_some_and(|t| t == TITLE.as_bytes())
         }
     }
+
+    // Wine can focus a child of the game client. Follow parents only,
+    // never siblings or the last window seen by the tracker.
+    fn focused_game(
+        root: Window,
+        mut focus: impl FnMut() -> Option<Window>,
+        is_game: impl Fn(Window) -> bool,
+        parent: impl Fn(Window) -> Option<Window>,
+    ) -> bool {
+        let Some(initial) = focus() else { return false };
+        let mut w = initial;
+        for _ in 0..32 {
+            if w <= 1 || w == root {
+                return false; // None, PointerRoot, or the desktop
+            }
+            if is_game(w) {
+                return focus() == Some(initial);
+            }
+            let Some(next) = parent(w) else { return false };
+            w = next;
+        }
+        false
+    }
+
+    #[test]
+    fn focus_must_stay_on_a_game_window_or_its_child() {
+        let check = |before, after| {
+            let mut replies = [before, after].into_iter();
+            focused_game(9, || replies.next().flatten(), |w| w == 10, |w| match w {
+                11 => Some(10),
+                12 => Some(9),
+                _ => None,
+            })
+        };
+        assert!(check(Some(10), Some(10)));
+        assert!(check(Some(11), Some(11)));
+        assert!(!check(Some(11), Some(12)));
+        assert!(!check(Some(10), None));
+        for w in [None, Some(0), Some(1), Some(9), Some(12), Some(13)] {
+            assert!(!check(w, w));
+        }
+    }
 }
 
 #[cfg(windows)]
 mod imp {
-    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, GetClientRect, IsIconic, IsWindowVisible};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, GetClientRect, GetForegroundWindow, IsIconic, IsWindowVisible};
 
     use super::{Geometry, TITLE, plausible};
 
@@ -115,6 +173,16 @@ mod imp {
         /// The window's client area, in physical pixels (winit makes the
         /// process per-monitor DPI aware).
         pub fn find(&mut self) -> Option<Geometry> {
+            self.window().map(|(_, geometry)| geometry)
+        }
+
+        pub fn focused(&self) -> bool {
+            let Some((game, _)) = self.window() else { return false };
+            // SAFETY: returns the foreground top-level window or null.
+            unsafe { GetForegroundWindow() == game }
+        }
+
+        fn window(&self) -> Option<(HWND, Geometry)> {
             // SAFETY: `title` is NUL-terminated UTF-16 that outlives the call;
             // the other calls get a window handle Windows just gave us and
             // valid, writable out-parameters.
@@ -132,7 +200,7 @@ mod imp {
                     return None;
                 }
                 let g = [p.x, p.y, r.right - r.left, r.bottom - r.top];
-                plausible(g).then_some(g)
+                plausible(g).then_some((hwnd, g))
             }
         }
     }

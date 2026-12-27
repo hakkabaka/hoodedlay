@@ -6,6 +6,9 @@
 //! X11 XTEST on Linux (the game runs on XWayland, so it receives it),
 //! `SendInput` on Windows.
 
+#[cfg(any(target_os = "linux", windows))]
+const FOCUS_ERROR: &str = "Focus Path of Exile 2 and try again.";
+
 #[cfg(target_os = "linux")]
 mod imp {
     use x11rb::connection::Connection;
@@ -17,8 +20,8 @@ mod imp {
     const XK_CONTROL_R: u32 = 0xffe4;
 
     pub fn send_copy() -> Result<(), String> {
-        let (conn, screen) = x11rb::connect(None).map_err(|e| format!("no X display: {e}"))?;
-        let root = conn.setup().roots[screen].root;
+        let finder = crate::overlay::game_window::Finder::new().ok_or(super::FOCUS_ERROR)?;
+        let (conn, root) = finder.display();
         let err = |e: &dyn std::fmt::Display| e.to_string();
         conn.xtest_get_version(2, 2)
             .map_err(|e| err(&e))?
@@ -54,6 +57,9 @@ mod imp {
         events.extend([(KEY_PRESS_EVENT, c), (KEY_RELEASE_EVENT, c)]);
         if !ctrl_held {
             events.push((KEY_RELEASE_EVENT, ctrl));
+        }
+        if !finder.focused() {
+            return Err(super::FOCUS_ERROR.into());
         }
         for (kind, code) in events {
             send(kind, code).map_err(|e| err(&e))?;
@@ -94,6 +100,10 @@ mod imp {
             inputs.extend([key(VK_C, false), key(VK_C, true)]);
             if !ctrl_held {
                 inputs.push(key(VK_CONTROL, true));
+            }
+            let finder = crate::overlay::game_window::Finder::new().ok_or(super::FOCUS_ERROR)?;
+            if !finder.focused() {
+                return Err(super::FOCUS_ERROR.into());
             }
             let sent = SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32);
             if sent as usize == inputs.len() {

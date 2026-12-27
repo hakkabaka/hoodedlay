@@ -340,18 +340,30 @@ impl Palette {
         let s = self.spacing;
         let sp = &mut style.spacing;
         sp.item_spacing = Vec2::new(8.0, 5.0) * s;
-        sp.button_padding = Vec2::new(7.0, 3.0) * s;
-        sp.window_margin = egui::Margin::same((10.0 * s).round() as i8);
-        sp.menu_margin = egui::Margin::same((6.0 * s).round() as i8);
+        sp.button_padding = Vec2::new(10.0, 5.0) * s;
+        sp.window_margin = egui::Margin::same((14.0 * s).round() as i8);
+        sp.menu_margin = egui::Margin::same((9.0 * s).round() as i8);
         sp.indent = 18.0 * s;
-        sp.interact_size = Vec2::new(40.0, (fs + 6.0).max(18.0));
+        sp.interact_size = Vec2::new(40.0, (fs + 10.0 * s).max(22.0));
         style
+    }
+
+    pub fn content_frame(&self, style: &egui::Style) -> egui::Frame {
+        egui::Frame::central_panel(style).inner_margin(self.page_margin(16.0))
+    }
+
+    fn page_margin(&self, vertical: f32) -> egui::Margin {
+        egui::Margin::symmetric(
+            (20.0 * self.spacing).round() as i8,
+            (vertical * self.spacing).round() as i8,
+        )
     }
 
     /// The fill for the top and bottom bars: the background, a little
     /// translucent over the backdrop.
     pub fn bar_frame(&self, style: &egui::Style) -> egui::Frame {
         egui::Frame::side_top_panel(style)
+            .inner_margin(self.page_margin(10.0))
             .fill(with_alpha(c(self.background), 225))
             .stroke(Stroke::new(1.0, with_alpha(c(self.border), 160)))
     }

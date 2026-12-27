@@ -3,7 +3,7 @@
 //! workspace and over the fullscreen game, never takes keyboard focus, and
 //! isn't blurred, shadowed or bordered.
 //!
-//! Focus mode lifts the no-focus part for a while (see [`set_focus_mode`]).
+//! Focus mode lifts the no-focus part for a while (see [`focus_worker`]).
 //!
 //! The rule lives only in the running compositor; nothing is written to the
 //! user's config. A config reload drops runtime rules, so it's registered
@@ -80,26 +80,29 @@ fn apply_legacy() -> Status {
     }
 }
 
-/// Focus mode: let the overlay take focus and focus it, or put things back
-/// and focus the window that had focus before (normally the game). Runs on
-/// a background thread, since each step starts `hyprctl`.
-pub fn set_focus_mode(on: bool, previous: Arc<Mutex<Option<String>>>) {
+/// Keep compositor calls off the UI thread and in input order. In particular,
+/// a delayed enter must never steal focus after the player pressed Escape.
+pub fn focus_worker() -> std::sync::mpsc::Sender<bool> {
+    let (tx, rx) = std::sync::mpsc::channel::<bool>();
     std::thread::spawn(move || {
         let overlay = format!("title:^({TITLE})$");
-        let result = if on {
-            *previous.lock().unwrap_or_else(|p| p.into_inner()) = active_window();
-            set_no_focus(&overlay, false).and_then(|()| focus(&overlay))
-        } else {
-            let back = previous.lock().unwrap_or_else(|p| p.into_inner()).take();
-            set_no_focus(&overlay, true).and_then(|()| match back {
-                Some(addr) => focus(&format!("address:{addr}")),
-                None => Ok(()),
-            })
-        };
-        if let Err(e) = result {
-            eprintln!("hoodedlay: Hyprland focus mode: {e}");
+        let mut previous = None;
+        for on in rx {
+            let result = if on {
+                previous = active_window();
+                set_no_focus(&overlay, false).and_then(|()| focus(&overlay))
+            } else {
+                set_no_focus(&overlay, true).and_then(|()| match previous.take() {
+                    Some(addr) => focus(&format!("address:{addr}")),
+                    None => Ok(()),
+                })
+            };
+            if let Err(e) = result {
+                eprintln!("hoodedlay: Hyprland focus mode: {e}");
+            }
         }
     });
+    tx
 }
 
 fn active_window() -> Option<String> {

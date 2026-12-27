@@ -46,6 +46,37 @@ impl Backdrop {
     }
 }
 
+/// The companion backdrop is static between resizes and theme changes.
+/// Reuse its triangles instead of tessellating thousands of details per frame.
+#[derive(Default)]
+pub struct Cache {
+    key: Option<(Rect, f32, Palette)>,
+    meshes: Vec<Shape>,
+}
+
+impl Cache {
+    pub fn paint(&mut self, painter: &Painter, rect: Rect, palette: &Palette) {
+        use eframe::egui::epaint::{ClippedShape, Primitive};
+
+        let scale = painter.pixels_per_point();
+        if !matches!(&self.key, Some((r, s, p)) if *r == rect && *s == scale && p == palette) {
+            let clipped = shapes(rect, palette)
+                .into_iter()
+                .map(|shape| ClippedShape::new(rect, shape))
+                .collect();
+            self.meshes = painter.ctx().tessellate(clipped, scale)
+                .into_iter()
+                .map(|primitive| match primitive.primitive {
+                    Primitive::Mesh(mesh) => Shape::mesh(mesh),
+                    _ => unreachable!("backdrops only use vector shapes"),
+                })
+                .collect();
+            self.key = Some((rect, scale, palette.clone()));
+        }
+        painter.extend(self.meshes.iter().cloned());
+    }
+}
+
 /// Paints the palette's backdrop over `rect`.
 pub fn paint(painter: &Painter, rect: Rect, p: &Palette) {
     painter.extend(shapes(rect, p));
@@ -323,6 +354,40 @@ impl Rng {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_backdrops_match_original_triangles_across_themes_and_resizes() {
+        use eframe::egui::{Context, RawInput, epaint::Primitive};
+        let ctx = Context::default();
+        let mut cache = Cache::default();
+        for base in crate::theme::BaseTheme::ALL {
+            let palette = base.palette();
+            for width in [760.0, 960.0] {
+                let rect = Rect::from_min_size(Pos2::ZERO, vec2(width, 620.0));
+                let mut render = |cached| {
+                    let mut output = ctx.run_ui(RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+                        if cached {
+                            cache.paint(ui.painter(), rect, &palette);
+                        } else {
+                            paint(ui.painter(), rect, &palette);
+                        }
+                    });
+                    output.textures_delta.clear();
+                    ctx.tessellate(output.shapes, output.pixels_per_point)
+                        .into_iter()
+                        .map(|p| match p.primitive {
+                            Primitive::Mesh(mesh) => (p.clip_rect, mesh),
+                            _ => unreachable!(),
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let original = render(false);
+                assert!(!original.is_empty());
+                assert!(render(true) == original, "cold cache: {base:?}");
+                assert!(render(true) == original, "warm cache: {base:?}");
+            }
+        }
+    }
 
     #[test]
     fn rng_is_deterministic_and_in_range() {

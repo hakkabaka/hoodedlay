@@ -72,9 +72,9 @@ A companion app and in-game overlay for Path of Exile 2, written in Rust with eg
 
 ## Overlay (`src/overlay/`)
 
-- One process: the overlay is an immediate viewport of the app, so it shares `PriceCheck` and `RunsView` and keeps running while the app window is minimized.
+- The overlay uses a deferred egui viewport in the same process. Its input and repaints run independently of the companion window. Both callbacks share `Views` on the event loop. Keep native hotkey registration on the main thread and route hotkey events to the overlay viewport.
 - glow renderer. glow picks one GL config for every window from the main window's flags, so the main window is created transparent too (it paints an opaque backdrop), or the overlay renders black.
-- Covers the game window, found by title `Path of Exile 2` or Steam class `steam_app_2694490` (`game_window.rs`, polled by `tracker.rs`). It reads only the window's position.
+- Covers the game window, found by title `Path of Exile 2` or Steam class `steam_app_2694490` (`game_window.rs`, polled by `tracker.rs`). The copy shortcut also verifies foreground focus before sending Ctrl+C.
 - Hotkeys via `global-hotkey` (X11 grabs, Win32 `RegisterHotKey`). Price check fires on key release: while a grabbed key is held, X11 sends the keyboard to us, so the Ctrl+C wouldn't reach the game.
 - Hyprland, with no user setup (`hyprland.rs`): registers a runtime window rule through `hyprctl eval` (Lua, 0.53+; `keyword windowrule` before that): float, pin, no focus, no blur/shadow/border. It's re-registered on `configreloaded`. Focus mode lifts `no_focus` with `set_prop`, then gives focus back to the window that had it. Never edit the user's Hyprland config.
 - XWayland with `force_zero_scaling` lays out monitors differently from Hyprland, so don't place the overlay by monitor guesses: follow the game window.

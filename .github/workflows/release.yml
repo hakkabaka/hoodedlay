@@ -65,6 +65,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.target }}
+      - name: Test Windows-specific code
+        if: runner.os == 'Windows'
+        run: cargo test --locked --target ${{ matrix.target }}
       - run: cargo build --release --locked --target ${{ matrix.target }}
 
       # The archive carries the README and the font licences (the OFL asks

@@ -1,6 +1,4 @@
-//! Settings tab. For now: appearance (pick a base theme, then customise it).
-
-use std::sync::mpsc::Sender;
+//! Overlay preferences and live appearance editor.
 
 use eframe::egui::{self, Color32, RichText, Sense, Stroke, Vec2};
 
@@ -8,16 +6,14 @@ use crate::overlay::Overlay;
 use crate::settings::{self, AppSettings, OverlaySettings};
 use crate::theme::{Backdrop, BaseTheme, FontChoice, Palette, Rgb, backdrop};
 
-const CARD_WIDTH: f32 = 180.0;
-
 pub struct SettingsView {
     settings: AppSettings,
     saved: AppSettings,
-    saver: Option<Sender<AppSettings>>,
-    path: Option<std::path::PathBuf>,
+    saver: Option<settings::Saver>,
     load_error: Option<String>,
     /// The palette last applied to the context.
     applied: Option<Palette>,
+    appearance: bool,
     // Preview widget state.
     demo_check: bool,
     demo_slider: f32,
@@ -31,10 +27,10 @@ impl SettingsView {
         Self {
             saved: settings.clone(),
             settings,
-            saver: path.clone().map(settings::spawn_saver),
-            path,
+            saver: path.map(settings::spawn_saver),
             load_error,
             applied: None,
+            appearance: false,
             demo_check: true,
             demo_slider: 0.6,
             demo_text: "Hello, exile".into(),
@@ -43,18 +39,28 @@ impl SettingsView {
 
     /// Call once per frame: restyles only when the palette changed, and
     /// saves only when the settings changed.
-    pub fn sync(&mut self, ctx: &egui::Context) {
+    pub fn sync(&mut self, ctx: &egui::Context) -> bool {
         let palette = self.settings.theme.palette();
-        if self.applied.as_ref() != Some(&palette) {
+        let changed = self.applied.as_ref() != Some(&palette);
+        if changed {
             let fonts = |p: &Palette| (p.body_font, p.heading_font, p.mono_font);
             let fonts_changed = self.applied.as_ref().map(fonts) != Some(fonts(&palette));
             palette.apply(ctx, fonts_changed);
             self.applied = Some(palette);
         }
+        self.queue_changes();
+        changed
+    }
+
+    pub fn overlay_changed(&self) -> bool {
+        self.settings.overlay != self.saved.overlay
+    }
+
+    pub fn queue_changes(&mut self) {
         if self.settings != self.saved {
             self.saved = self.settings.clone();
             if let Some(tx) = &self.saver {
-                let _ = tx.send(self.saved.clone());
+                tx.queue(self.saved.clone());
             }
         }
     }
@@ -64,13 +70,11 @@ impl SettingsView {
         self.settings.theme.palette()
     }
 
-    /// Writes the current settings right away. For shutdown, when the
-    /// background saver may not get to run.
-    pub fn save_now(&self) {
-        if let Some(path) = &self.path
-            && let Err(e) = settings::write_atomic(path, &self.settings)
-        {
-            eprintln!("hoodedlay: couldn't save {}: {e}", path.display());
+    /// Include edits from the last frame and wait for the single writer.
+    pub fn save_now(&mut self) {
+        self.queue_changes();
+        if let Some(saver) = self.saver.take() {
+            saver.finish();
         }
     }
 
@@ -83,23 +87,29 @@ impl SettingsView {
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, overlay: Option<&Overlay>) {
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+        if overlay.is_some() {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.appearance, false, "Overlay");
+                ui.selectable_value(&mut self.appearance, true, "Appearance");
+            });
+            ui.separator();
+        }
+        egui::ScrollArea::vertical().id_salt(self.appearance).auto_shrink(false).show(ui, |ui| {
             if let Some(e) = &self.load_error {
                 ui.colored_label(ui.visuals().warn_fg_color, format!("{e}. Using defaults."));
             }
-            if let Some(overlay) = overlay {
+            if let Some(overlay) = overlay && !self.appearance {
                 overlay.settings_ui(ui, &mut self.settings.overlay);
-                ui.add_space(8.0);
-                ui.separator();
+                return;
             }
             ui.heading("Appearance");
             ui.add_space(4.0);
-            ui.label("Base theme");
+            ui.label("Choose a base theme");
             self.base_cards(ui);
             ui.add_space(8.0);
             ui.separator();
-            ui.horizontal(|ui| {
-                ui.strong("Customise");
+            ui.horizontal_wrapped(|ui| {
+                ui.heading("Customise");
                 let custom = self.settings.theme.custom.is_some();
                 if custom {
                     ui.weak(format!("(changed from {})", self.settings.theme.base.name()));
@@ -113,10 +123,15 @@ impl SettingsView {
             });
             ui.weak("Changes apply right away. Picking another base theme drops your changes.");
             ui.add_space(4.0);
-            ui.columns(2, |cols| {
-                self.customise(&mut cols[0]);
-                self.preview(&mut cols[1]);
-            });
+            if ui.available_width() >= 39.0 * ui.text_style_height(&egui::TextStyle::Body) {
+                ui.columns(2, |cols| {
+                    self.customise(&mut cols[0]);
+                    self.preview(&mut cols[1]);
+                });
+            } else {
+                egui::CollapsingHeader::new("Live preview").show(ui, |ui| self.preview(ui));
+                self.customise(ui);
+            }
             ui.add_space(8.0);
             egui::CollapsingHeader::new("Font licences").show(ui, |ui| {
                 ui.label("The bundled fonts are under the SIL Open Font License 1.1.");
@@ -130,94 +145,55 @@ impl SettingsView {
     }
 
     fn base_cards(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::splat(10.0);
-            for base in BaseTheme::ALL {
-                let p = base.palette();
-                let selected = self.settings.theme.base == base;
-                // Cards draw in their own colours, whatever the current theme.
-                let card_r = p.corner_radius.min(4);
-                let frame = egui::Frame::new()
-                    .stroke(Stroke::new(
-                        if selected { 2.5 } else { 1.0 },
-                        rgb(if selected { p.accent } else { p.border }),
-                    ))
-                    .corner_radius(card_r)
-                    .inner_margin(10.0);
-                // Reserve a slot now so the card's own backdrop lands under
-                // its contents; it's filled once the card's size is known.
-                let slot = ui.painter().add(egui::Shape::Noop);
-                let resp = frame
-                    .show(ui, |ui| ui.vertical(|ui| {
-                        ui.set_width(CARD_WIDTH);
-                        ui.spacing_mut().item_spacing.y = 4.0;
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(base.name())
-                                    .color(rgb(p.text))
-                                    .family(p.heading_font.family())
-                                    .size(19.0),
-                            );
-                            if selected {
-                                ui.label(RichText::new("selected").color(rgb(p.accent)).small());
-                            }
-                        });
-                        // Fixed height, so every card is the same size.
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(CARD_WIDTH, 30.0),
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                ui.set_min_height(30.0);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(base.tagline())
-                                            .color(rgb(p.text))
-                                            .family(p.body_font.family())
-                                            .size(12.0),
-                                    )
-                                    .wrap(),
-                                );
-                            },
-                        );
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            for col in [p.surface, p.accent, p.text, p.success, p.warn, p.error] {
-                                let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                                ui.painter().rect_filled(rect, p.corner_radius.min(8), rgb(col));
-                            }
-                        });
-                        // A tiny button sample in the card's own style.
-                        let (rect, _) = ui.allocate_exact_size(Vec2::new(90.0, 22.0), Sense::hover());
-                        ui.painter().rect(
-                            rect,
-                            p.corner_radius,
-                            rgb(p.surface),
-                            Stroke::new(p.border_width, rgb(p.border)),
-                            egui::StrokeKind::Inside,
-                        );
-                        ui.painter().text(
-                            rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "Button",
-                            egui::FontId::new(13.0, p.body_font.family()),
+        let gap = 8.0;
+        let width = ui.available_width();
+        let columns = (((width + gap) / (132.0 + gap)) as usize).clamp(1, BaseTheme::ALL.len());
+        let card_width = ((width + gap) / columns as f32 - gap).min(240.0);
+        for row in BaseTheme::ALL.chunks(columns) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for &base in row {
+                    let p = base.palette();
+                    let selected = self.settings.theme.base == base;
+                    let (rect, response) = ui.allocate_exact_size(Vec2::new(card_width, 80.0), Sense::click());
+                    response.widget_info(|| {
+                        egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), selected, base.name())
+                    });
+                    if ui.is_rect_visible(rect) {
+                        let painter = ui.painter_at(rect);
+                        backdrop::paint(&painter, rect, &p);
+                        let focus = response.hovered() || response.has_focus();
+                        let stroke = if selected || focus {
+                            Stroke::new(if selected { 2.5 } else { 1.5 }, rgb(p.accent))
+                        } else {
+                            Stroke::new(1.0, rgb(p.border))
+                        };
+                        painter.rect_stroke(rect, p.corner_radius.min(4), stroke, egui::StrokeKind::Inside);
+                        painter.text(
+                            rect.left_top() + Vec2::new(12.0, 14.0),
+                            egui::Align2::LEFT_TOP,
+                            base.name(),
+                            egui::FontId::new(17.0, p.heading_font.family()),
                             rgb(p.text),
                         );
-                    }))
-                    .response;
-                let bg = resp.rect.shrink(1.0);
-                ui.painter()
-                    .with_clip_rect(bg)
-                    .set(slot, egui::Shape::Vec(backdrop::shapes(bg, &p)));
-                let click = ui
-                    .interact(resp.rect, ui.scope_id().with(("theme-card", base.name())), Sense::click())
-                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                if click.clicked() && !selected {
-                    self.settings.theme.base = base;
-                    self.settings.theme.custom = None;
+                        if selected {
+                            let center = rect.right_top() + Vec2::new(-18.0, 24.0);
+                            painter.circle_stroke(center, 6.0, Stroke::new(1.5, rgb(p.accent)));
+                            painter.circle_filled(center, 3.0, rgb(p.accent));
+                        }
+                        let swatch = (rect.width() - 34.0) / 6.0;
+                        for (i, col) in [p.surface, p.accent, p.text, p.success, p.warn, p.error].into_iter().enumerate() {
+                            let pos = rect.left_bottom() + Vec2::new(12.0 + i as f32 * (swatch + 2.0), -30.0);
+                            painter.rect_filled(egui::Rect::from_min_size(pos, Vec2::new(swatch, 15.0)), p.corner_radius.min(4), rgb(col));
+                        }
+                    }
+                    if response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(base.tagline()).clicked() && !selected {
+                        self.settings.theme.base = base;
+                        self.settings.theme.custom = None;
+                    }
                 }
-            }
-        });
+            });
+        }
     }
 
     fn customise(&mut self, ui: &mut egui::Ui) {
@@ -284,8 +260,8 @@ impl SettingsView {
     }
 
     fn preview(&mut self, ui: &mut egui::Ui) {
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.strong("Preview");
+        egui::Frame::group(ui.style()).inner_margin(ui.spacing().window_margin).show(ui, |ui| {
+            ui.strong("Live preview");
             ui.horizontal(|ui| {
                 let _ = ui.button("Button");
                 let _ = ui.selectable_label(true, "Selected");
@@ -295,7 +271,7 @@ impl SettingsView {
             ui.add(egui::Slider::new(&mut self.demo_slider, 0.0..=1.0).text("Slider"));
             ui.horizontal(|ui| {
                 let l = ui.label("Text field");
-                ui.text_edit_singleline(&mut self.demo_text).labelled_by(l.id);
+                ui.add(egui::TextEdit::singleline(&mut self.demo_text).desired_width(ui.available_width())).labelled_by(l.id);
             });
             ui.add(egui::ProgressBar::new(self.demo_slider).show_percentage().desired_width(220.0));
             let _ = ui.link("A link");
@@ -357,9 +333,9 @@ mod tests {
                 saved: settings.clone(),
                 settings,
                 saver: None,
-                path: None,
                 load_error: None,
                 applied: None,
+                appearance: false,
                 demo_check: true,
                 demo_slider: 0.6,
                 demo_text: "Hello, exile".into(),
@@ -368,7 +344,7 @@ mod tests {
     }
 
     #[test]
-    fn picking_a_base_drops_customisation() {
+    fn reset_drops_customisation() {
         let mut p = BaseTheme::Iron.palette();
         p.accent = [1, 2, 3];
         let mut view = SettingsView::detached(ThemeSettings { base: BaseTheme::Iron, custom: Some(p) });
@@ -385,6 +361,24 @@ mod tests {
         assert_eq!(view.settings.theme.custom, None);
     }
 
+    #[test]
+    fn theme_cards_work_at_default_and_narrow_widths() {
+        for width in [760.0, 390.0] {
+            let mut view = SettingsView::detached(ThemeSettings { base: BaseTheme::Iron, custom: None });
+            let mut harness = egui_kittest::Harness::builder()
+                .with_size([width, 620.0])
+                .build_ui(|ui| {
+                    view.sync(ui.ctx());
+                    view.palette().content_frame(ui.style()).show(ui, |ui| view.ui(ui, None));
+                });
+            harness.run();
+            harness.get_by_label("Parchment").click();
+            harness.run();
+            drop(harness);
+            assert_eq!(view.settings.theme.base, BaseTheme::Parchment);
+        }
+    }
+
     /// Renders the Settings tab in each base theme to PNGs, for eyeballing.
     /// `HOODEDLAY_SHOTS=<dir> cargo test render_themes -- --ignored`
     #[test]
@@ -396,12 +390,13 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         for base in BaseTheme::ALL {
             let mut view = SettingsView::detached(ThemeSettings { base, custom: None });
+            let mut cache = backdrop::Cache::default();
             let mut harness = egui_kittest::Harness::builder()
                 .with_size([1200.0, 900.0])
                 .build_ui(|ui| {
                     view.sync(ui.ctx());
-                    backdrop::paint(ui.painter(), ui.max_rect().expand(8.0), &view.palette());
-                    egui::Frame::central_panel(ui.style()).show(ui, |ui| view.ui(ui, None));
+                    cache.paint(ui.painter(), ui.max_rect().expand(8.0), &view.palette());
+                    view.palette().content_frame(ui.style()).show(ui, |ui| view.ui(ui, None));
                 });
             harness.run();
             let img = harness.render().unwrap();
