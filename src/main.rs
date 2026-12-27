@@ -8,6 +8,7 @@ mod config;
 mod item;
 mod overlay;
 mod price_check;
+mod repaint;
 mod runs;
 mod runs_view;
 mod settings;
@@ -32,11 +33,13 @@ fn main() -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default().with_inner_size([760.0, 620.0]);
     // Title bar and taskbar icon. Bundled, so it can't fail at runtime
     // unless the file is corrupt; then the OS default is fine.
-    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon/hoodedlay.png")) {
-        viewport = viewport.with_icon(icon);
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon/hoodedlay.png")).ok().map(Arc::new);
+    if let Some(icon) = &icon {
+        viewport = viewport.with_icon(icon.clone());
     }
     let settings = SettingsView::new();
-    if settings.overlay_enabled() {
+    // Windows can enable the overlay without restarting the app.
+    if cfg!(windows) || settings.overlay_enabled() {
         // glow picks one GL config for every window from the main one's
         // flags, so the overlay can only be see-through if this is too. The
         // main window paints an opaque backdrop, so it looks the same.
@@ -63,7 +66,7 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "hoodedlay",
         options,
-        Box::new(|cc| Ok(Box::new(App::new(cc.egui_ctx.clone(), settings)))),
+        Box::new(|cc| Ok(Box::new(App::new(cc.egui_ctx.clone(), settings, icon)))),
     )
 }
 
@@ -84,37 +87,69 @@ enum View {
     Settings,
 }
 
-struct App {
-    account: Account,
-    view: View,
+// Both viewport callbacks run on the event loop. Workers only send results,
+// and never acquire this lock.
+struct Views {
     runs: RunsView,
     settings: SettingsView,
+    price_check: Result<PriceCheck, String>,
+    panels: overlay::Panels,
+}
+
+impl Views {
+    // Whichever viewport runs first consumes the reply exactly once.
+    fn update_price(&mut self) {
+        if let Ok(price) = &mut self.price_check {
+            price.update();
+            if price.take_close() {
+                self.panels.close_price();
+            }
+        }
+    }
+}
+
+struct App {
+    backdrop: theme::backdrop::Cache,
+    icon: Option<egui::TextureHandle>,
+    account: Account,
+    view: View,
+    views: Arc<Mutex<Views>>,
     overlay: Overlay,
     show_account: bool,
-    /// `Err` if the trade client couldn't start.
-    price_check: Result<PriceCheck, String>,
     profile: Shared<Result<api::Profile, String>>,
     ctx: egui::Context,
 }
 
 impl App {
-    fn new(ctx: egui::Context, settings: SettingsView) -> Self {
+    fn new(ctx: egui::Context, settings: SettingsView, icon: Option<Arc<egui::IconData>>) -> Self {
         let repaint_ctx = ctx.clone();
         let account = match OAuthConfig::from_env()
-            .and_then(|cfg| Auth::new(cfg, move || repaint_ctx.request_repaint()))
+            .and_then(|cfg| Auth::new(cfg, move || repaint_ctx.request_repaint_of(egui::ViewportId::ROOT)))
         {
             Ok(auth) => Account::Enabled(auth),
             Err(e) => Account::Disabled(e.to_string()),
         };
         let contact = std::env::var("HOODEDLAY_CONTACT").ok().filter(|c| !c.trim().is_empty());
+        let icon = icon.map(|icon| {
+            let size = [icon.width as usize, icon.height as usize];
+            let image = egui::ColorImage::from_rgba_unmultiplied(size, &icon.rgba);
+            ctx.load_texture("hoodedlay", image, egui::TextureOptions::LINEAR)
+        });
+        let overlay = Overlay::new(&ctx, settings.overlay_enabled());
+        let views = Views {
+            panels: overlay::Panels::new(&overlay),
+            runs: RunsView::new(ctx.clone()),
+            settings,
+            price_check: PriceCheck::new(ctx.clone(), contact.as_deref()),
+        };
         Self {
+            backdrop: Default::default(),
+            icon,
             account,
             view: View::PriceCheck,
-            runs: RunsView::new(ctx.clone()),
-            overlay: Overlay::new(&ctx, settings.overlay_enabled()),
-            settings,
+            views: Arc::new(Mutex::new(views)),
+            overlay,
             show_account: false,
-            price_check: PriceCheck::new(ctx.clone(), contact.as_deref()),
             profile: Arc::new(Mutex::new(None)),
             ctx,
         }
@@ -138,7 +173,7 @@ impl App {
         std::thread::spawn(move || {
             let result = api::profile(&auth).map_err(|e| e.to_string());
             *slot.lock().unwrap() = Some(result);
-            ctx.request_repaint();
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
         });
     }
 
@@ -217,43 +252,89 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // The background saver may still hold the last change.
-        self.settings.save_now();
+        self.views.lock().unwrap().settings.save_now();
+    }
+
+    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.views.lock().unwrap().update_price();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.settings.sync(&self.ctx);
-        let palette = self.settings.palette();
-        theme::backdrop::paint(
+        let shared = self.views.clone();
+        let mut views = shared.lock().unwrap();
+        let restyled = views.settings.sync(&self.ctx);
+        // eframe can run a hidden parent just to keep its child alive.
+        // Keep registering the overlay, but skip companion layout and timers.
+        if ui.input(|i| i.viewport().visible() == Some(false)) {
+            views.runs.repaint.companion(false);
+            if let Ok(price) = &views.price_check {
+                price.repaint.companion(false);
+            }
+            drop(views);
+            self.overlay.ui(&self.ctx, &self.views, restyled);
+            return;
+        }
+        let palette = views.settings.palette();
+        self.backdrop.paint(
             &self.ctx.layer_painter(egui::LayerId::background()),
             self.ctx.content_rect(),
             &palette,
         );
-        egui::Panel::top("top_bar").frame(palette.bar_frame(ui.style())).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading("hoodedlay");
-                ui.separator();
-                ui.selectable_value(&mut self.view, View::PriceCheck, "Price check");
-                ui.selectable_value(&mut self.view, View::Runs, "Runs");
-                ui.selectable_value(&mut self.view, View::Settings, "Settings");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button(self.account_label()).clicked() {
+        let bar = palette.bar_frame(ui.style());
+        egui::Panel::top("top_bar").frame(bar).show(ui, |ui| {
+            let compact = ui.available_width() < palette.font_size * 40.0;
+            ui.horizontal_wrapped(|ui| {
+                if !compact {
+                    if let Some(icon) = &self.icon {
+                        ui.image((icon.id(), egui::Vec2::splat(28.0)));
+                    }
+                    ui.heading("hoodedlay");
+                    ui.separator();
+                }
+                for (view, title) in [
+                    (View::PriceCheck, "Price check"),
+                    (View::Runs, "Runs"),
+                    (View::Settings, "Settings"),
+                ] {
+                    let tab = ui.selectable_value(&mut self.view, view, title);
+                    if self.view == view {
+                        let stroke = egui::Stroke::new(2.0, ui.visuals().hyperlink_color);
+                        ui.painter().hline(tab.rect.x_range(), tab.rect.bottom() + 2.0, stroke);
+                    }
+                }
+                let label = self.account_label();
+                let button = egui::Button::new(if compact { "Account" } else { &label })
+                    .selected(self.show_account)
+                    .truncate();
+                if compact {
+                    if ui.add(button).on_hover_text(&label).clicked() {
                         self.show_account = !self.show_account;
                     }
-                });
+                } else {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(button).on_hover_text(&label).clicked() {
+                            self.show_account = !self.show_account;
+                        }
+                    });
+                }
             });
         });
-        egui::Panel::bottom("notice").frame(palette.bar_frame(ui.style())).show(ui, |ui| {
+        egui::Panel::bottom("notice").frame(bar).show(ui, |ui| {
             ui.small(GGG_NOTICE);
         });
-        egui::CentralPanel::default().show(ui, |ui| match self.view {
-            View::PriceCheck => match &mut self.price_check {
+        views.runs.repaint.companion(self.view == View::Runs);
+        if let Ok(price) = &views.price_check {
+            price.repaint.companion(self.view == View::PriceCheck);
+        }
+        egui::CentralPanel::default().frame(palette.content_frame(ui.style())).show(ui, |ui| match self.view {
+            View::PriceCheck => match &mut views.price_check {
                 Ok(pc) => pc.ui(ui),
                 Err(e) => {
                     ui.colored_label(ui.visuals().error_fg_color, format!("Price check unavailable: {e}"));
                 }
             },
-            View::Runs => self.runs.ui(ui),
-            View::Settings => self.settings.ui(ui, Some(&self.overlay)),
+            View::Runs => views.runs.ui(ui),
+            View::Settings => views.settings.ui(ui, Some(&self.overlay)),
         });
 
         let mut open = self.show_account;
@@ -271,12 +352,8 @@ impl eframe::App for App {
             });
         self.show_account = open;
 
-        self.overlay.ui(
-            &self.ctx.clone(),
-            self.settings.overlay_mut(),
-            self.price_check.as_mut().ok(),
-            &mut self.runs,
-        );
+        drop(views);
+        self.overlay.ui(&self.ctx, &self.views, restyled);
     }
 }
 

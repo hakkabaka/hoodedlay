@@ -22,6 +22,9 @@ mod hyprland;
 mod keys;
 mod tracker;
 
+use std::sync::{Arc, Mutex};
+
+use crate::Views;
 use eframe::egui::{
     self, Id, Pos2, Rect, Stroke, Vec2, ViewportBuilder, ViewportCommand, ViewportId,
 };
@@ -39,20 +42,25 @@ const PRICE_SIZE: Vec2 = egui::vec2(380.0, 420.0);
 const RUNS_SIZE: Vec2 = egui::vec2(250.0, 170.0);
 const MIN_PANEL: Vec2 = egui::vec2(180.0, 80.0);
 
-fn viewport_id() -> ViewportId {
+pub(crate) fn viewport_id() -> ViewportId {
     ViewportId::from_hash_of("hoodedlay-overlay")
 }
 
 pub struct Overlay {
     hotkeys: Result<Hotkeys, String>,
-    tracker: GameTracker,
+    tracker: Option<GameTracker>,
+    #[cfg(target_os = "linux")]
+    hyprland: Arc<Mutex<hyprland::Status>>,
+}
+
+pub(crate) struct Panels {
     show_price: bool,
     focus: bool,
     #[cfg(target_os = "linux")]
-    hyprland: std::sync::Arc<std::sync::Mutex<hyprland::Status>>,
-    /// The window to give focus back to after focus mode (Hyprland).
+    hyprland: Arc<Mutex<hyprland::Status>>,
+    /// Serialize enter/leave operations on one compositor worker.
     #[cfg(target_os = "linux")]
-    focus_return: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    focus_worker: Option<std::sync::mpsc::Sender<bool>>,
 }
 
 impl Overlay {
@@ -61,22 +69,16 @@ impl Overlay {
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
     pub fn new(ctx: &egui::Context, enabled: bool) -> Self {
         let wake = ctx.clone();
-        let hotkeys = Hotkeys::new(move || wake.request_repaint());
-        let wake = ctx.clone();
-        let tracker = GameTracker::spawn(move || wake.request_repaint());
+        let hotkeys = Hotkeys::new(move || wake.request_repaint_of(viewport_id()));
         Self {
             hotkeys,
-            tracker,
-            show_price: false,
-            focus: false,
+            tracker: None,
             #[cfg(target_os = "linux")]
             hyprland: if enabled {
                 hyprland::setup()
             } else {
                 std::sync::Arc::new(std::sync::Mutex::new(hyprland::Status::NotHyprland))
             },
-            #[cfg(target_os = "linux")]
-            focus_return: Default::default(),
         }
     }
 
@@ -92,24 +94,16 @@ impl Overlay {
 
     /// For Settings: whether the game window was found.
     pub fn game_found(&self) -> bool {
-        self.tracker.game().is_some()
+        self.tracker.as_ref().and_then(GameTracker::game).is_some()
     }
 
-    /// Call from the app's `ui` every frame. Handles hotkey presses and
-    /// draws the overlay viewport.
-    pub fn ui(
-        &mut self,
-        ctx: &egui::Context,
-        settings: &mut OverlaySettings,
-        mut price: Option<&mut PriceCheck>,
-        runs: &mut RunsView,
-    ) {
-        if let Some(p) = price.as_deref_mut() {
-            p.update();
-            if p.take_close() {
-                self.show_price = false;
-            }
-        }
+    /// Keep native hotkey registration on the main thread. The overlay has
+    /// its own repaint schedule so a drag never needs a companion frame.
+    pub(crate) fn ui(&mut self, ctx: &egui::Context, shared: &Arc<Mutex<Views>>, restyled: bool) {
+        let mut views = shared.lock().unwrap();
+        let redraw = restyled || views.settings.overlay_changed();
+        let Views { settings, price_check, panels, runs } = &mut *views;
+        let settings = settings.overlay_mut();
         if let Ok(h) = &mut self.hotkeys {
             if settings.enabled {
                 h.set([
@@ -122,7 +116,97 @@ impl Overlay {
                 h.set(["", "", "", ""]);
             }
         }
-        let actions = self.hotkeys.as_ref().map(Hotkeys::poll).unwrap_or_default();
+        // A custom rectangle never needs game-window discovery.
+        if settings.enabled && custom_area(settings).is_none() {
+            self.tracker.get_or_insert_with(|| {
+                let wake = ctx.clone();
+                GameTracker::spawn(move || wake.request_repaint_of(ViewportId::ROOT))
+            });
+        } else {
+            self.tracker = None;
+        }
+        if !settings.enabled {
+            runs.repaint.overlay(false);
+            if let Ok(price) = price_check {
+                price.repaint.overlay(false);
+            }
+            if panels.focus {
+                panels.set_focus(ctx, false);
+            }
+            // Not calling `show_viewport_*` closes the window.
+            return;
+        }
+
+        let events = self.hotkeys.as_ref().ok().map(Hotkeys::events);
+        let scale = overlay_scale(ctx);
+        let area = self.screen_area(ctx, settings, scale);
+        let builder = ViewportBuilder::default()
+            .with_title(TITLE)
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_always_on_top()
+            .with_taskbar(false)
+            .with_resizable(false)
+            .with_position(area.min)
+            .with_inner_size(area.size())
+            .with_mouse_passthrough(!panels.focus);
+        // A backend may invoke the callback inline. Never hold the lock
+        // during registration, or keep the app alive through egui's callback.
+        drop(views);
+        let weak = Arc::downgrade(shared);
+        ctx.show_viewport_deferred(viewport_id(), builder, move |ui, _| {
+            let Some(shared) = weak.upgrade() else { return };
+            let mut views = shared.lock().unwrap();
+            views.update_price();
+            let Views { settings, price_check, panels, runs } = &mut *views;
+            let prefs = settings.overlay_mut();
+            if !prefs.enabled {
+                return;
+            }
+            let actions = events.as_ref().map(hotkeys::Events::poll).unwrap_or_default();
+            panels.actions(ui.ctx(), prefs, price_check.as_mut().ok(), actions);
+            panels.draw(ui, ui.ctx().content_rect().size(), prefs, price_check.as_mut().ok(), runs);
+            // The first child frame on another monitor can reveal a new
+            // DPI. Rebuild the parent-owned geometry at that scale.
+            let scale_changed = ui.ctx().pixels_per_point() != scale;
+            // Save released drags even when the companion is minimized.
+            let edited = settings.overlay_changed();
+            if edited {
+                settings.queue_changes();
+            }
+            if edited || scale_changed {
+                ui.ctx().request_repaint_of(ViewportId::ROOT);
+            }
+        });
+        if redraw {
+            ctx.request_repaint_of(viewport_id());
+        }
+    }
+}
+
+impl Panels {
+    pub(crate) fn new(_overlay: &Overlay) -> Self {
+        Self {
+            show_price: false,
+            focus: false,
+            #[cfg(target_os = "linux")]
+            hyprland: _overlay.hyprland.clone(),
+            #[cfg(target_os = "linux")]
+            focus_worker: None,
+        }
+    }
+
+    pub(crate) fn close_price(&mut self) {
+        self.show_price = false;
+    }
+
+    fn actions(
+        &mut self,
+        ctx: &egui::Context,
+        settings: &mut OverlaySettings,
+        mut price: Option<&mut PriceCheck>,
+        actions: Vec<Action>,
+    ) {
         for action in actions {
             match action {
                 // In focus mode the overlay has the keyboard, so the copy
@@ -146,39 +230,19 @@ impl Overlay {
                 Action::FocusMode => self.set_focus(ctx, !self.focus),
             }
         }
-        if !settings.enabled {
-            if self.focus {
-                self.set_focus(ctx, false);
-            }
-            // Not calling `show_viewport_*` closes the window.
-            return;
-        }
-
-        let area = self.screen_area(ctx, settings);
-        let builder = ViewportBuilder::default()
-            .with_title(TITLE)
-            .with_decorations(false)
-            .with_transparent(true)
-            .with_always_on_top()
-            .with_taskbar(false)
-            .with_resizable(false)
-            .with_position(area.min)
-            .with_inner_size(area.size())
-            .with_mouse_passthrough(!self.focus);
-        // The window stays open while the overlay is on, even with no panel
-        // showing: opening a new window could take focus from the game.
-        ctx.show_viewport_immediate(viewport_id(), builder, |ui, _class| {
-            self.panels(ui, area.size(), settings, price.as_deref_mut(), runs);
-        });
     }
 
     /// Enters or leaves focus mode, moving keyboard focus to the overlay or
     /// back to the game.
     fn set_focus(&mut self, ctx: &egui::Context, on: bool) {
         self.focus = on;
+        // Done and Escape run in the child. Restore click-through immediately,
+        // even while the parent is minimized and throttled.
+        ctx.send_viewport_cmd_to(viewport_id(), ViewportCommand::MousePassthrough(!on));
         #[cfg(target_os = "linux")]
         if *self.hyprland.lock().unwrap_or_else(|p| p.into_inner()) == hyprland::Status::Applied {
-            hyprland::set_focus_mode(on, self.focus_return.clone());
+            let worker = self.focus_worker.get_or_insert_with(hyprland::focus_worker);
+            let _ = worker.send(on);
             return;
         }
         if on {
@@ -188,7 +252,7 @@ impl Overlay {
         }
     }
 
-    fn panels(
+    fn draw(
         &mut self,
         ui: &mut egui::Ui,
         size: Vec2,
@@ -207,6 +271,10 @@ impl Overlay {
             leave |= ctx.input(|i| i.key_pressed(egui::Key::Escape));
         }
 
+        runs.repaint.overlay(settings.runs_visible);
+        if let Some(price) = &price {
+            price.repaint.overlay(self.show_price);
+        }
         if self.show_price {
             let key = settings.price_check_key.clone();
             let place = Place {
@@ -265,32 +333,42 @@ impl Overlay {
         done
     }
 
+}
+
+impl Overlay {
     /// Where the overlay goes, in points: the area set in Settings, else
     /// over the game window, else the app window's monitor from the top
     /// left of the screen.
-    fn screen_area(&self, ctx: &egui::Context, settings: &OverlaySettings) -> Rect {
-        // The overlay's own scale once it exists: on Windows it can differ
-        // per monitor.
-        let ppp = ctx
-            .input_for(viewport_id(), |i| i.viewport().native_pixels_per_point)
-            .or_else(|| ctx.input(|i| i.viewport().native_pixels_per_point))
-            .unwrap_or(1.0)
-            .max(0.1);
+    fn screen_area(&self, ctx: &egui::Context, settings: &OverlaySettings, ppp: f32) -> Rect {
         let px_rect = |[x, y, w, h]: [i32; 4]| {
             Rect::from_min_size(
                 egui::pos2(x as f32, y as f32) / ppp,
                 egui::vec2(w as f32, h as f32) / ppp,
             )
         };
-        if let Some(a) = settings.area.filter(|a| a[2] > 0 && a[3] > 0) {
+        if let Some(a) = custom_area(settings) {
             return px_rect(a);
         }
-        if let Some(g) = self.tracker.game() {
+        if let Some(g) = self.tracker.as_ref().and_then(GameTracker::game) {
             return px_rect(g);
         }
         let monitor = ctx.input(|i| i.viewport().monitor_size);
         Rect::from_min_size(Pos2::ZERO, monitor.unwrap_or(egui::vec2(1920.0, 1080.0) / ppp))
     }
+}
+
+fn custom_area(settings: &OverlaySettings) -> Option<game_window::Geometry> {
+    settings.area.filter(|a| a[2] > 0 && a[3] > 0)
+}
+
+// egui-winit multiplies both position and size by native DPI and UI zoom.
+// Use the child's monitor scale, falling back to the parent's at creation.
+fn overlay_scale(ctx: &egui::Context) -> f32 {
+    let native = ctx
+        .input_for(viewport_id(), |i| i.viewport().native_pixels_per_point)
+        .or_else(|| ctx.input(|i| i.viewport().native_pixels_per_point))
+        .unwrap_or(1.0);
+    (native * ctx.zoom_factor()).max(0.1)
 }
 
 /// Where a panel sits and how big it is, as saved in settings.
@@ -453,6 +531,80 @@ impl Overlay {
 mod tests {
     use super::*;
 
+    #[test]
+    fn game_geometry_uses_overlay_monitor_dpi_and_ui_zoom() {
+        let ctx = egui::Context::default();
+        ctx.set_zoom_factor(1.25);
+        let mut input = egui::RawInput::default();
+        input.viewports.get_mut(&ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.0);
+        ctx.run_ui(input.clone(), |ui| {
+            assert_eq!(overlay_scale(ui.ctx()), 1.25);
+        }).textures_delta.clear();
+        input.viewport_id = viewport_id();
+        input.viewports.insert(viewport_id(), egui::ViewportInfo {
+            parent: Some(ViewportId::ROOT),
+            native_pixels_per_point: Some(1.5),
+            ..Default::default()
+        });
+        ctx.run_ui(input, |ui| {
+            assert_eq!(overlay_scale(ui.ctx()), 1.875);
+        }).textures_delta.clear();
+    }
+
+    #[test]
+    fn drag_commits_on_release_without_parent_frames() {
+        use egui::{Event, PointerButton, RawInput};
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(false);
+        let saved = Arc::new(Mutex::new(OverlaySettings::default()));
+        let id = viewport_id();
+        let mut root = ctx.run_ui(RawInput::default(), |ui| {
+            let saved = saved.clone();
+            ui.ctx().show_viewport_deferred(id, ViewportBuilder::default(), move |ui, _| {
+                let mut settings = saved.lock().unwrap();
+                let settings = &mut *settings;
+                panel(ui.ctx(), "Run timer", Place {
+                    pos: &mut settings.runs_pos,
+                    size: &mut settings.runs_size,
+                    default_pos: egui::pos2(100.0, 100.0),
+                    default_size: RUNS_SIZE,
+                }, true, |ui| { ui.label("Test"); });
+            });
+        });
+        root.textures_delta.clear();
+        let cb = root.viewport_output[&id].viewport_ui_cb.as_ref().unwrap();
+        let frame = |events| {
+            let mut input = RawInput {
+                viewport_id: id,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1000.0, 700.0))),
+                events,
+                ..Default::default()
+            };
+            input.viewports.insert(id, egui::ViewportInfo {
+                parent: Some(ViewportId::ROOT),
+                ..Default::default()
+            });
+            ctx.run_ui(input, |ui| cb(ui)).textures_delta.clear();
+        };
+        let button = |pos, pressed| Event::PointerButton {
+            pos, pressed, button: PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        };
+        let pos = || saved.lock().unwrap().runs_pos.unwrap();
+        frame(vec![]);
+        frame(vec![]);
+        let start = pos();
+        let from = egui::pos2(start[0] + 120.0, start[1] + 20.0);
+        let to = from + egui::vec2(90.0, 60.0);
+        frame(vec![Event::PointerMoved(from)]);
+        frame(vec![button(from, true)]);
+        frame(vec![Event::PointerMoved(from.lerp(to, 0.5))]);
+        frame(vec![Event::PointerMoved(to)]);
+        assert_eq!(pos(), start);
+        frame(vec![button(to, false)]);
+        frame(vec![]);
+        assert_eq!(pos(), [start[0] + 90.0, start[1] + 60.0]);
+    }
+
     /// Renders the Overlay settings section to a PNG, for eyeballing.
     /// `HOODEDLAY_SHOTS=<dir> cargo test render_overlay_settings -- --ignored`
     #[test]
@@ -468,7 +620,7 @@ mod tests {
         let mut harness = egui_kittest::Harness::builder().with_size([900.0, 560.0]).build_ui(|ui| {
             palette.apply(ui.ctx(), true);
             crate::theme::backdrop::paint(ui.painter(), ui.max_rect().expand(8.0), &palette);
-            egui::Frame::central_panel(ui.style()).show(ui, |ui| overlay.settings_ui(ui, &mut settings));
+            palette.content_frame(ui.style()).show(ui, |ui| overlay.settings_ui(ui, &mut settings));
         });
         harness.run();
         harness.render().unwrap().save(dir.join("overlay-settings.png")).unwrap();

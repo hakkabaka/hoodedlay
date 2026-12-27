@@ -1,4 +1,4 @@
-//! Where the game window is. A small thread looks for it once a second and
+//! Where the game window is. A worker follows it and
 //! wakes the UI only when it appears, moves, resizes or goes away, so the
 //! overlay can sit exactly over it.
 
@@ -7,7 +7,10 @@ use std::time::Duration;
 
 use super::game_window::{Finder, Geometry};
 
-const POLL: Duration = Duration::from_secs(1);
+// Full desktop scans are relatively expensive. Once found, both platforms
+// can check a single window cheaply, including while it is being dragged.
+const DISCOVER: Duration = Duration::from_secs(1);
+const TRACK: Duration = Duration::from_millis(150);
 
 pub struct GameTracker {
     game: Arc<Mutex<Option<Geometry>>>,
@@ -32,7 +35,9 @@ impl GameTracker {
 }
 
 fn poll(weak: &Weak<Mutex<Option<Geometry>>>, wake: &dyn Fn()) {
-    let Some(mut finder) = Finder::new() else { return };
+    let Some(mut finder) = Finder::new() else {
+        return;
+    };
     loop {
         let Some(game) = weak.upgrade() else { return };
         let found = finder.find();
@@ -44,6 +49,6 @@ fn poll(weak: &Weak<Mutex<Option<Geometry>>>, wake: &dyn Fn()) {
         if changed {
             wake();
         }
-        std::thread::sleep(POLL);
+        std::thread::sleep(if found.is_some() { TRACK } else { DISCOVER });
     }
 }

@@ -1,6 +1,9 @@
 //! Runs view: play sessions from Client.txt (kept in the run database), the
 //! maps and zones in each with their time, and a loot value the user types in.
 
+mod finder;
+mod maps;
+
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -17,7 +20,38 @@ enum Deleted {
     Run(RunKey),
 }
 
+#[derive(Default, PartialEq)]
+enum Ranking {
+    #[default]
+    MostPlayed,
+    Fastest,
+    Loot,
+}
+
+#[derive(Default, PartialEq)]
+enum Tab {
+    #[default]
+    History,
+    Maps,
+    Find,
+}
+
+#[derive(Default)]
+struct MapView {
+    session_only: bool,
+    currency: Currency,
+    ranking: Ranking,
+    history: maps::Cache,
+    session: maps::Cache,
+}
+
 pub struct RunsView {
+    tab: Tab,
+    finder: finder::Finder,
+    found_run: Option<RunKey>,
+    scroll_to_found: bool,
+    maps: MapView,
+    pub(crate) repaint: crate::repaint::Repaints,
     worker: RunsWorker,
     /// Session id; `None` follows the newest session.
     selected: Option<i64>,
@@ -35,8 +69,16 @@ pub struct RunsView {
 
 impl RunsView {
     pub fn new(ctx: egui::Context) -> Self {
+        let repaint = crate::repaint::Repaints::new(ctx);
+        let wake = repaint.clone();
         Self {
-            worker: RunsWorker::spawn(move || ctx.request_repaint()),
+            tab: Tab::default(),
+            finder: finder::Finder::default(),
+            found_run: None,
+            scroll_to_found: false,
+            maps: MapView::default(),
+            repaint,
+            worker: RunsWorker::spawn(move || wake.notify()),
             selected: None,
             path_input: None,
             pending: HashMap::new(),
@@ -84,12 +126,35 @@ impl RunsView {
             .selected
             .and_then(|id| snap.sessions.iter().find(|s| s.id() == id))
             .unwrap_or_else(|| snap.sessions.last().expect("not empty"));
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut self.tab, Tab::History, "Run history");
+            ui.selectable_value(&mut self.tab, Tab::Maps, "Map stats");
+            ui.selectable_value(&mut self.tab, Tab::Find, "Find runs");
+        });
+        if self.tab == Tab::Find {
+            if let Some(key) = self.finder.ui(ui, &snap, now) {
+                self.selected = Some(key.session);
+                self.found_run = Some(key);
+                self.scroll_to_found = true;
+                self.tab = Tab::History;
+                ui.ctx().request_repaint();
+            }
+            if snap.sessions.last().is_some_and(|s| s.is_live(now)) {
+                ui.ctx().request_repaint_after(Duration::from_secs(1));
+            }
+            return;
+        }
         self.session_picker(ui, &snap.sessions, session, now);
         self.summary(ui, session, now);
         ui.separator();
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            self.runs_table(ui, session, now);
-        });
+        if self.tab == Tab::Maps {
+            self.maps.ui(ui, &snap, session.id(), now);
+        } else {
+            egui::ScrollArea::both().id_salt("run_history").auto_shrink(false).show(ui, |ui| {
+                self.runs_table(ui, session, now);
+            });
+            self.scroll_to_found = false;
+        }
 
         if session.is_live(now) {
             ui.ctx().request_repaint_after(Duration::from_secs(1));
@@ -151,6 +216,23 @@ impl RunsView {
                             .heading()
                             .strong(),
                     );
+                    if let Some(run) = s.runs.get(i)
+                        && run.kind == AreaKind::Map
+                        && let Some(stats) = self
+                            .maps
+                            .history
+                            .get(&snap, None, now)
+                            .get(&(run.area_id.clone(), run.area_level))
+                    {
+                        let delta = s.run_secs(i, now) - stats.median;
+                        let pace = if delta <= 0 { "to median" } else { "over median" };
+                        ui.weak(format!(
+                            "{} {pace} ({} {})",
+                            fmt_duration(delta.abs()),
+                            stats.count,
+                            if stats.count == 1 { "run" } else { "runs" }
+                        ));
+                    }
                 }
                 None => {
                     ui.weak(format!("In {} (deleted run, not timed)", loc.name));
@@ -289,7 +371,9 @@ impl RunsView {
                     for (i, s) in sessions.iter().enumerate().rev() {
                         let newest = i + 1 == sessions.len();
                         let picked = if newest { None } else { Some(s.id()) };
-                        ui.selectable_value(&mut self.selected, picked, session_label(s, now));
+                        if ui.selectable_value(&mut self.selected, picked, session_label(s, now)).clicked() {
+                            self.found_run = None;
+                        }
                     }
                 });
             if current.is_live(now) {
@@ -394,7 +478,18 @@ impl RunsView {
             ui.end_row();
             // Newest first, so the run in progress is on top.
             for (i, run) in session.runs.iter().enumerate().rev() {
-                ui.label(fmt_local(run.first_entered, "%H:%M"));
+                let key = session.run_key(run);
+                let time = fmt_local(run.first_entered, "%H:%M");
+                if self.found_run.as_ref() == Some(&key) {
+                    let marker = ui.label(egui::RichText::new(time).strong()
+                        .background_color(ui.visuals().selection.bg_fill))
+                        .on_hover_text("Opened from Find runs");
+                    if self.scroll_to_found {
+                        marker.scroll_to_me(Some(egui::Align::Center));
+                    }
+                } else {
+                    ui.label(time);
+                }
                 if current == Some(i) {
                     ui.horizontal(|ui| {
                         let accent = ui.visuals().selection.stroke.color;
@@ -416,7 +511,6 @@ impl RunsView {
                     ui.weak("–");
                 }
 
-                let key = session.run_key(run);
                 let mut loot = self.loot_of(&key, run).unwrap_or_default();
                 let mut changed = false;
                 ui.horizontal(|ui| {
@@ -501,6 +595,77 @@ impl RunsView {
             }
         });
         changed
+    }
+}
+
+impl MapView {
+    fn ui(&mut self, ui: &mut egui::Ui, snap: &Snapshot, selected: i64, now: i64) {
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut self.session_only, false, "All sessions");
+            ui.selectable_value(&mut self.session_only, true, "Selected session");
+            ui.separator();
+            ui.label("Rank by");
+            ui.selectable_value(&mut self.ranking, Ranking::MostPlayed, "Runs");
+            ui.selectable_value(&mut self.ranking, Ranking::Fastest, "Median time");
+            ui.selectable_value(&mut self.ranking, Ranking::Loot, "Loot per hour");
+            egui::ComboBox::new("map_currency", "Currency")
+                .selected_text(self.currency.short())
+                .width(65.0)
+                .show_ui(ui, |ui| {
+                    for c in Currency::ALL {
+                        ui.selectable_value(&mut self.currency, c, c.short());
+                    }
+                });
+        });
+        let rows = if self.session_only {
+            self.session.get(snap, Some(selected), now)
+        } else {
+            self.history.get(snap, None, now)
+        };
+        if rows.is_empty() {
+            ui.weak("No timed maps in this selection. Leave a map to include it here.");
+            return;
+        }
+        let currency = self.currency;
+        let mut ranked: Vec<_> = rows.iter().collect();
+        ranked.sort_by(|(_, a), (_, b)| match self.ranking {
+            Ranking::MostPlayed => b.count.cmp(&a.count),
+            Ranking::Fastest => a.median.cmp(&b.median),
+            Ranking::Loot => b
+                .rate(currency)
+                .map_or(0.0, |r| r.1)
+                .total_cmp(&a.rate(currency).map_or(0.0, |r| r.1)),
+        });
+        ui.weak("Excludes the live map. Loot per hour uses recorded amounts over all active map time. No currency conversion.");
+        egui::ScrollArea::both()
+            .id_salt("map_stats")
+            .auto_shrink(false)
+            .show(ui, |ui| {
+                egui::Grid::new("map_stats_grid").striped(true).show(ui, |ui| {
+                    for title in ["Map", "Level", "Runs", "Median", "Best", "Deaths", "Logged"] {
+                        ui.strong(title);
+                    }
+                    ui.strong(format!("{}/h", currency.short()));
+                    ui.end_row();
+                    for ((id, level), stats) in ranked {
+                        ui.label(&stats.name).on_hover_text(id);
+                        ui.label(level.to_string());
+                        ui.label(stats.count.to_string());
+                        ui.monospace(fmt_duration(stats.median));
+                        ui.monospace(fmt_duration(stats.best));
+                        ui.label(stats.deaths.to_string());
+                        let rate = stats.rate(currency);
+                        ui.label(format!("{}/{}", rate.map_or(0, |r| r.0), stats.count))
+                            .on_hover_text("Runs with loot entered in the selected currency");
+                        if let Some((_, hourly)) = rate {
+                            ui.strong(fmt_amount(hourly));
+                        } else {
+                            ui.weak("–");
+                        }
+                        ui.end_row();
+                    }
+                });
+            });
     }
 }
 

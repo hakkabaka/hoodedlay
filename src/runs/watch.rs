@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use super::db::{self, Db, SETTING_LOG_PATH};
 use super::{Loot, RunKey, Session, Tracker};
-use crate::client_log::LineParser;
+use crate::client_log::{Event, LineParser};
 
 const POLL: Duration = Duration::from_secs(1);
 const RETRY: Duration = Duration::from_secs(5);
@@ -36,6 +36,8 @@ pub struct Snapshot {
     pub status: Status,
     /// From the database: everything not deleted, oldest first.
     pub sessions: Arc<Vec<Session>>,
+    /// Changes on history reloads, but not when only last_seen advances.
+    pub history_revision: u64,
     /// Set if history can't be saved or loaded.
     pub db_error: Option<String>,
 }
@@ -61,6 +63,7 @@ impl RunsWorker {
             path: None,
             status: Status::Loading,
             sessions: Arc::new(Vec::new()),
+            history_revision: 0,
             db_error: None,
         }));
         let (tx, rx) = mpsc::channel();
@@ -110,9 +113,25 @@ fn run(rx: &Receiver<Command>, shared: &Mutex<Snapshot>, on_change: &dyn Fn()) {
             None => (Status::NotFound, RETRY),
             Some((path, r)) => {
                 let before = r.tracker.sessions.len();
+                let last_seen = r.tracker.sessions.last().map(|s| s.last_seen);
                 match r.read_new(path) {
+                    Ok(Batch::Heartbeat) if !r.first_pass && !changed && db_error.is_none() => {
+                        if let Some(s) = r.tracker.sessions.last()
+                            && last_seen != Some(s.last_seen)
+                        {
+                            match publish_heartbeat(&mut db, shared, s) {
+                                Ok(true) => on_change(),
+                                Ok(false) => {}
+                                Err(e) => {
+                                    db_error = Some(format!("couldn't save runs: {e}"));
+                                    changed = true;
+                                }
+                            }
+                        }
+                        (Status::Watching, POLL)
+                    }
                     Ok(fed) => {
-                        if fed || r.first_pass {
+                        if fed != Batch::Idle || r.first_pass {
                             // Only the last session can change, plus any
                             // that started in this batch.
                             let from = if r.first_pass { 0 } else { before.saturating_sub(1) };
@@ -150,6 +169,7 @@ fn run(rx: &Receiver<Command>, shared: &Mutex<Snapshot>, on_change: &dyn Fn()) {
                 snap.path = reader.as_ref().map(|(p, _)| p.clone());
                 snap.status = status.clone();
                 snap.sessions = sessions;
+                snap.history_revision += 1;
                 snap.db_error = db_error.clone();
             }
             on_change();
@@ -181,6 +201,41 @@ fn run(rx: &Receiver<Command>, shared: &Mutex<Snapshot>, on_change: &dyn Fn()) {
     }
 }
 
+/// Keep loot and tombstones from the published snapshot. The worker is the
+/// only writer. If a frame still holds the old snapshot, copy outside the lock.
+fn publish_heartbeat(db: &mut Db, shared: &Mutex<Snapshot>, s: &Session) -> rusqlite::Result<bool> {
+    if !db.touch(s)? {
+        db.upsert(std::slice::from_ref(s))?;
+        let sessions = Arc::new(db.load()?);
+        let mut snap = shared.lock().unwrap_or_else(|p| p.into_inner());
+        snap.sessions = sessions;
+        snap.history_revision += 1;
+        return Ok(true);
+    }
+    let mut snap = shared.lock().unwrap_or_else(|p| p.into_inner());
+    let Ok(i) = snap.sessions.binary_search_by_key(&s.id(), Session::id) else {
+        return Ok(false); // deleted session
+    };
+    if let Some(sessions) = Arc::get_mut(&mut snap.sessions) {
+        sessions[i].last_seen = s.last_seen;
+    } else {
+        let old = snap.sessions.clone();
+        drop(snap);
+        let mut sessions = (*old).clone();
+        sessions[i].last_seen = s.last_seen;
+        shared.lock().unwrap_or_else(|p| p.into_inner()).sessions = Arc::new(sessions);
+    }
+    Ok(true)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Batch {
+    Idle,
+    /// Only Event::Other lines. Tracker updates last_seen but no run data.
+    Heartbeat,
+    Events,
+}
+
 struct Reader {
     tracker: Tracker,
     parser: LineParser,
@@ -203,9 +258,8 @@ impl Default for Reader {
 }
 
 impl Reader {
-    /// Reads whatever was appended since last time. Returns whether any
-    /// complete line was fed.
-    fn read_new(&mut self, path: &Path) -> std::io::Result<bool> {
+    /// Reads whatever was appended since last time.
+    fn read_new(&mut self, path: &Path) -> std::io::Result<Batch> {
         let file = File::open(path)?;
         let len = file.metadata()?.len();
         if len < self.offset {
@@ -213,11 +267,11 @@ impl Reader {
             *self = Self::default();
         }
         if len == self.offset {
-            return Ok(false);
+            return Ok(Batch::Idle);
         }
         let mut reader = BufReader::with_capacity(1 << 16, file);
         reader.seek(SeekFrom::Start(self.offset))?;
-        let mut fed = false;
+        let mut fed = Batch::Idle;
         loop {
             let n = reader.read_until(b'\n', &mut self.partial)?;
             if n == 0 {
@@ -229,8 +283,12 @@ impl Reader {
             }
             let line = String::from_utf8_lossy(&self.partial);
             if let Some(l) = self.parser.parse(&line) {
+                if l.event != Event::Other {
+                    fed = Batch::Events;
+                } else if fed == Batch::Idle {
+                    fed = Batch::Heartbeat;
+                }
                 self.tracker.feed(l);
-                fed = true;
             }
             self.partial.clear();
         }
@@ -309,20 +367,121 @@ mod tests {
         f.flush().unwrap();
 
         let mut r = Reader { parser: LineParser::utc(), ..Reader::default() };
-        assert!(r.read_new(&path).unwrap());
+        assert_eq!(r.read_new(&path).unwrap(), Batch::Events);
         assert_eq!(r.tracker.sessions[0].runs[0].name, "MapEpitaph");
 
         writeln!(f, "taph]").unwrap();
         f.flush().unwrap();
-        assert!(r.read_new(&path).unwrap());
+        assert_eq!(r.read_new(&path).unwrap(), Batch::Events);
         assert_eq!(r.tracker.sessions[0].runs[0].name, "Epitaph");
-        assert!(!r.read_new(&path).unwrap());
+        assert_eq!(r.read_new(&path).unwrap(), Batch::Idle);
+
+        writeln!(f, "2026/12/19 23:06:21 1 [INFO Client 1] unrelated").unwrap();
+        assert_eq!(r.read_new(&path).unwrap(), Batch::Heartbeat);
+        writeln!(f, "2026/12/19 23:06:22 1 [INFO Client 1] : AFK mode is now ON").unwrap();
+        writeln!(f, "2026/12/19 23:06:23 1 [INFO Client 1] unrelated").unwrap();
+        assert_eq!(r.read_new(&path).unwrap(), Batch::Events);
 
         // Truncation starts over.
         File::create(&path).unwrap();
-        assert!(!r.read_new(&path).unwrap());
+        assert_eq!(r.read_new(&path).unwrap(), Batch::Idle);
         assert!(r.tracker.sessions.is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn history(mut db: Db, count: i64) -> (Db, Session) {
+        use crate::client_log::LogLine;
+        let mut tracker = Tracker::default();
+        for n in 0..count {
+            let start = n * 10_000;
+            tracker.feed(LogLine { ts: start, event: Event::LoginConnect });
+            for seed in 0..20 {
+                tracker.feed(LogLine {
+                    ts: start + seed * 300,
+                    event: Event::AreaGenerated {
+                        level: 75,
+                        area_id: "MapEpitaph".into(),
+                        seed: seed as u64,
+                    },
+                });
+            }
+        }
+        db.upsert(&tracker.sessions).unwrap();
+        (db, tracker.sessions.pop().unwrap())
+    }
+
+    fn published(db: &Db) -> Mutex<Snapshot> {
+        Mutex::new(Snapshot {
+            path: None,
+            status: Status::Watching,
+            sessions: Arc::new(db.load().unwrap()),
+            history_revision: 0,
+            db_error: None,
+        })
+    }
+
+    #[test]
+    fn heartbeat_preserves_edits_and_outstanding_snapshots() {
+        let (mut db, mut s) = history(Db::in_memory().unwrap(), 2);
+        db.set_run_deleted(&s.run_key(&s.runs[1]), true).unwrap();
+        db.set_loot(&s.run_key(&s.runs[0]), Some(&Loot::default())).unwrap();
+        let shared = published(&db);
+        let old = shared.lock().unwrap().sessions.clone();
+        for _ in 0..2 {
+            s.last_seen += 1;
+            assert!(publish_heartbeat(&mut db, &shared, &s).unwrap());
+            assert_eq!(*shared.lock().unwrap().sessions, db.load().unwrap());
+        }
+        assert_eq!(old[1].last_seen, s.last_seen - 2);
+        assert_eq!(shared.lock().unwrap().history_revision, 0);
+
+        db.set_session_deleted(s.id(), true).unwrap();
+        let shared = published(&db);
+        s.last_seen += 1;
+        assert!(!publish_heartbeat(&mut db, &shared, &s).unwrap());
+        assert_eq!(*shared.lock().unwrap().sessions, db.load().unwrap());
+        db.set_session_deleted(s.id(), false).unwrap();
+        assert_eq!(db.load().unwrap()[1].last_seen, s.last_seen);
+    }
+
+    /// Compare identical histories with and without filesystem commit costs.
+    /// cargo test benchmark_heartbeat -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn benchmark_heartbeat() {
+        use std::time::Instant;
+        let dir = PathBuf::from("target").join(format!("heartbeat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (disk, count) in [(false, 100), (true, 100), (true, 500)] {
+            for incremental in [false, true] {
+                let path = dir.join("history.sqlite");
+                let db = match (disk, incremental) {
+                    (false, _) => Db::in_memory(),
+                    (true, false) => Db::open_rollback(&path),
+                    (true, true) => Db::open(&path),
+                }.unwrap();
+                let (mut db, mut s) = history(db, count);
+                let shared = published(&db);
+                let start = Instant::now();
+                for _ in 0..100 {
+                    s.last_seen += 1;
+                    if incremental {
+                        assert!(publish_heartbeat(&mut db, &shared, &s).unwrap());
+                    } else {
+                        db.upsert(std::slice::from_ref(&s)).unwrap();
+                        let sessions = Arc::new(db.load().unwrap());
+                        shared.lock().unwrap().sessions = sessions;
+                    }
+                }
+                println!("100 heartbeats, {} runs, disk={disk}, incremental={incremental}: {:?}", count * 20, start.elapsed());
+                assert_eq!(*shared.lock().unwrap().sessions, db.load().unwrap());
+                drop(db);
+                if disk {
+                    std::fs::remove_file(path).unwrap();
+                }
+            }
+        }
+        std::fs::remove_dir(dir).unwrap();
     }
 
     /// Parses the real log on this machine, if there is one.
